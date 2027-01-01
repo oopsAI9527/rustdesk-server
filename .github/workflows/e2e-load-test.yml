@@ -18,13 +18,15 @@ jobs:
           git -C libs/hbb_common apply "$PWD/e2e/load/hbb_common.patch"
           git apply e2e/load/server.patch
           cargo build --release --locked --bin hbbs && cp target/release/hbbs out/hbbs-after
-          for v in pool keep; do git apply e2e/load/$v.patch; cargo build --release --locked --bin hbbs && cp target/release/hbbs out/hbbs-$v; git apply -R e2e/load/$v.patch; done
+          git apply -R e2e/load/server.patch && git apply e2e/load/server-old.patch
+          cargo build --release --locked --bin hbbs && cp target/release/hbbs out/hbbs-old
+          git apply -R e2e/load/server-old.patch && git apply e2e/load/server.patch
           (cd e2e/load/sealload && CARGO_TARGET_DIR=$RUNNER_TEMP/load cargo build --release --locked && cp $RUNNER_TEMP/load/release/sealload "$GITHUB_WORKSPACE/out/")
           sha256sum out/*
       - name: Unit tests with the patches
         run: set -o pipefail; cargo test --locked --lib 2>&1 | grep -E "^test |test result|panicked|^error"
       - name: Smoke test
-        run: ulimit -n 65536 || true; W=$PWD/out bash e2e/load/run.sh smoke3
+        run: ulimit -n 65536 || true; W=$PWD/out bash e2e/load/run.sh smoke4
       - uses: actions/upload-artifact@v4
         with: { name: bin, path: out, retention-days: 3 }
   load:
@@ -34,7 +36,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        set: [p50, p100, p200, free, ended]
+        set: [bench, core1, core2, core3, core4, over, long]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4

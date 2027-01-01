@@ -15,7 +15,7 @@ use hbb_common::{
 use std::sync::{atomic::{AtomicU64, Ordering::Relaxed}, Arc, Mutex, OnceLock};
 
 #[derive(Default)]
-struct Stats { online: AtomicU64, sealed: AtomicU64, plain: AtomicU64, answers: AtomicU64, lost: AtomicU64, hellos: AtomicU64, cookies: AtomicU64, refused: AtomicU64, expired: AtomicU64, longest: AtomicU64, rebinds: AtomicU64, restarts: AtomicU64, lat: Mutex<Vec<u32>> }
+struct Stats { unproven: AtomicU64, online: AtomicU64, sealed: AtomicU64, plain: AtomicU64, answers: AtomicU64, lost: AtomicU64, hellos: AtomicU64, cookies: AtomicU64, refused: AtomicU64, expired: AtomicU64, longest: AtomicU64, rebinds: AtomicU64, restarts: AtomicU64, lat: Mutex<Vec<u32>> }
 
 /// `Plain` counts its rounds as the client's `Fallback` does: a hello goes with round 63.
 #[derive(PartialEq, Clone, Copy)]
@@ -45,7 +45,7 @@ async fn tx(sock: &Arc<UdpSocket>, d: &[u8], to: std::net::SocketAddr) {
 
 async fn device(n: u32, seed: u32, server: std::net::SocketAddr, key: Option<sign::PublicKey>, start: Duration, end: Instant, st: Arc<Stats>) {
     sleep(start).await;
-    let ip = std::net::Ipv4Addr::new(127, 1 + (n >> 16) as u8, (n >> 8) as u8, n as u8);
+    let ip = if std::env::var("ONEIP").is_ok() { std::net::Ipv4Addr::LOCALHOST } else { std::net::Ipv4Addr::new(127, 1 + (n >> 16) as u8, (n >> 8) as u8, n as u8) };
     let mut sock = match UdpSocket::bind((ip, 0)).await { Ok(s) => Arc::new(s), Err(e) => { eprintln!("bind {e}"); return } };
     let mut s32 = [0u8; 32]; s32[..4].copy_from_slice(&n.to_be_bytes()); s32[4..8].copy_from_slice(&seed.to_be_bytes());
     let (pk, sk) = sign::keypair_from_seed(&sign::Seed(s32));
@@ -54,7 +54,7 @@ async fn device(n: u32, seed: u32, server: std::net::SocketAddr, key: Option<sig
     let id = format!("ld{seed}x{n:07}");
     let peer = { let mut m = RendezvousMessage::new(); m.set_register_peer(RegisterPeer { id: id.clone(), ..Default::default() }); m.write_to_bytes().unwrap() };
     let rpk = { let mut m = RendezvousMessage::new(); m.set_register_pk(RegisterPk { id, uuid: s32[..16].to_vec().into(), pk: pk.0.to_vec().into(), ..Default::default() }); m.write_to_bytes().unwrap() };
-    let (mut up, mut was_sealed) = (false, false);
+    let (mut up, mut was_sealed, mut was_unproven) = (false, false, false);
     // As the client: after four unanswered rounds, and a minute since the last time, a new socket that probes afresh
     // if it had sealed.
     let (mut fails, mut last_rebind) = (0, Instant::now());
@@ -85,7 +85,9 @@ async fn device(n: u32, seed: u32, server: std::net::SocketAddr, key: Option<sig
         match mode {
             M::Probing(_) => {}
             M::Plain(_) => { st.plain.fetch_add(1, Relaxed); tx(&sock, &peer, server).await; }
-            M::Sealed => { let d = seal.as_mut().unwrap().seal(&peer).unwrap(); tx(&sock, &d, server).await; }
+            M::Sealed => { let d = seal.as_mut().unwrap().seal(&peer).unwrap(); tx(&sock, &d, server).await;
+                // It carries its 64-byte proof until the server holds it.
+                let u = d.len() > peer.len() + 64; if u != was_unproven { if u { st.unproven.fetch_add(1, Relaxed); } else { st.unproven.fetch_sub(1, Relaxed); } was_unproven = u; } }
         }
         let wait = if matches!(mode, M::Probing(_)) { Duration::from_millis(1000) } else { Duration::from_millis(3000) };
         let mut done = false;
@@ -187,7 +189,7 @@ fn pct(v: &mut Vec<u32>, p: f64) -> f64 { if v.is_empty() { return 0. } v.sort_u
 
 #[tokio::main]
 async fn main() {
-    sodiumoxide::init().unwrap();
+    if std::env::var("NOINIT").is_err() { sodiumoxide::init().unwrap(); }
     let a: Vec<String> = std::env::args().collect();
     if a[1] == "bench" { return bench() }
     if a[1] == "flood" { return flood(&a).await }
@@ -210,7 +212,7 @@ async fn main() {
             if all_sealed.is_none() && st.sealed.load(Relaxed) >= n as u64 * 999 / 1000 / if half { 2 } else { 1 } { all_sealed = Some(t) } }
         let mut l = std::mem::take(&mut *st.lat.lock().unwrap());
         let (ans, lost) = (st.answers.load(Relaxed), st.lost.load(Relaxed));
-        println!("{:6.0}s online {} sealed {} rounds/s {} lost {} p50 {:.1} ms p99 {:.1} ms max {:.0} ms", t0.elapsed().as_secs_f64(), st.online.load(Relaxed), st.sealed.load(Relaxed), (ans - last.0) / 5, lost - last.1, pct(&mut l, 0.5), pct(&mut l, 0.99), pct(&mut l, 1.0));
+        println!("{:6.0}s online {} sealed {} rounds/s {} lost {} p50 {:.1} ms p99 {:.1} ms max {:.0} ms, without proof {}", t0.elapsed().as_secs_f64(), st.online.load(Relaxed), st.sealed.load(Relaxed), (ans - last.0) / 5, lost - last.1, pct(&mut l, 0.5), pct(&mut l, 0.99), pct(&mut l, 1.0), st.unproven.load(Relaxed));
         last = (ans, lost); lats.append(&mut l);
     }
     println!("TIMES a device went over 30 s without an answer (shows offline): {}, longest {:.0} s; new ports {}, restarts {}", st.expired.load(Relaxed), st.longest.load(Relaxed) as f64 / 1000., st.rebinds.load(Relaxed), st.restarts.load(Relaxed));

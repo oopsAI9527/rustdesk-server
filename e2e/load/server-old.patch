@@ -1,0 +1,1311 @@
+diff --git a/src/lib.rs b/src/lib.rs
+index 8da29a2..2308306 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -3,4 +3,5 @@ pub use rendezvous_server::*;
+ pub mod common;
+ mod database;
+ mod peer;
++mod udp_seal;
+ mod version;
+diff --git a/src/peer.rs b/src/peer.rs
+index 9e4cbec..450e88a 100644
+--- a/src/peer.rs
++++ b/src/peer.rs
+@@ -42,6 +42,7 @@ pub(crate) struct Peer {
+     pub(crate) info: PeerInfo,
+     // pub(crate) disabled: bool,
+     pub(crate) reg_pk: (u32, Instant), // how often register_pk
++    pub(crate) udp_seal: std::sync::Mutex<Option<Box<crate::udp_seal::PeerSeal>>>,
+ }
+ 
+ impl Default for Peer {
+@@ -56,6 +57,7 @@ impl Default for Peer {
+             // user: None,
+             // disabled: false,
+             reg_pk: (0, get_expired_time()),
++            udp_seal: Default::default(),
+         }
+     }
+ }
+diff --git a/src/rendezvous_server.rs b/src/rendezvous_server.rs
+index 9555bed..1f16bb4 100644
+--- a/src/rendezvous_server.rs
++++ b/src/rendezvous_server.rs
+@@ -1,5 +1,6 @@
+ use crate::common::*;
+ use crate::peer::*;
++use crate::udp_seal::{self, ReplySocket, UdpIn};
+ use hbb_common::{
+     allow_err, bail,
+     bytes::{Bytes, BytesMut},
+@@ -43,6 +44,7 @@ use std::{
+ #[derive(Clone, Debug)]
+ enum Data {
+     Msg(Box<RendezvousMessage>, SocketAddr),
++    SealedMsg(Box<RendezvousMessage>, SocketAddr, u64),
+     RelayServers0(String),
+     RelayServers(RelayServers),
+ }
+@@ -184,6 +186,7 @@ impl RendezvousServer {
+         rmem: usize,
+     ) -> ResultType<()> {
+         let (key, sk) = Self::get_server_sk(key)?;
++        udp_seal::set_key(sk.as_ref());
+         init_client_ip_config()?;
+         let nat_port = port - 1;
+         let ws_port = port + 2;
+@@ -343,6 +346,7 @@ impl RendezvousServer {
+                 Some(data) = rx.recv() => {
+                     match data {
+                         Data::Msg(msg, addr) => { allow_err!(forward_udp(socket, msg.as_ref(), addr).await); }
++                        Data::SealedMsg(msg, addr, key_id) => { allow_err!(forward_sealed(socket, msg.as_ref(), addr, key_id).await); }
+                         Data::RelayServers0(rs) => { self.parse_relay_servers(&rs); }
+                         Data::RelayServers(rs) => { self.relay_servers = Arc::new(rs); }
+                     }
+@@ -424,11 +428,37 @@ impl RendezvousServer {
+         socket: &mut FramedSocket,
+         key: &str,
+     ) -> ResultType<()> {
++        let (sealed, reply) = match udp_seal::open(bytes, addr.ip()) {
++            UdpIn::Plain => (None, None),
++            UdpIn::Drop => return Ok(()),
++            UdpIn::Cookie(cookie) => return socket.send_bytes(cookie.into(), addr).await,
++            UdpIn::Hello(reply) => {
++                let mut socket = ReplySocket::new(socket, Some(reply));
++                return socket.send(&RendezvousMessage::new(), addr).await;
++            }
++            UdpIn::Sealed(opened, reply) => (Some(opened), Some(reply)),
++        };
++        let socket = &mut ReplySocket::new(socket, reply);
++        let bytes: &[u8] = sealed.as_ref().map_or(&bytes[..], |o| &o.payload[..]);
+         if let Ok(msg_in) = RendezvousMessage::parse_from_bytes(bytes) {
+             match msg_in.union {
+                 Some(rendezvous_message::Union::RegisterPeer(rp)) => {
+                     // B registered
+                     if !rp.id.is_empty() && rp.id.len() <= MAX_PEER_ID_LEN {
++                        let id = rp.id.clone();
++                        let Some(admitted) = udp_seal::admit(&self.pm, &id, sealed.as_ref()).await
++                        else {
++                            if udp_seal::guard_refused(&self.pm, &id, sealed.as_ref()).await {
++                                let mut msg_out = RendezvousMessage::new();
++                                msg_out.set_register_peer_response(RegisterPeerResponse {
++                                    request_pk: true,
++                                    ..Default::default()
++                                });
++                                socket.send(&msg_out, addr).await?;
++                            }
++                            return Ok(());
++                        };
++                        socket.set_proven(admitted.proven());
+                         log::trace!("New peer registered: {:?} {:?}", &rp.id, &addr);
+                         self.update_addr(rp.id, addr, socket).await?;
+                         if self.inner.serial > rp.serial {
+@@ -440,14 +470,29 @@ impl RendezvousServer {
+                             });
+                             socket.send(&msg_out, addr).await?;
+                         }
++                        udp_seal::record(&self.pm, &id, addr, sealed.as_ref(), admitted).await;
+                     }
+                 }
+                 Some(rendezvous_message::Union::RegisterPk(rk)) => {
+                     if rk.uuid.is_empty() || rk.pk.is_empty() {
+                         return Ok(());
+                     }
+-                    let id = rk.id;
+                     let ip = addr.ip().to_string();
++                    let Some(admitted) = udp_seal::admit(&self.pm, &rk.id, sealed.as_ref()).await
++                    else {
++                        // A machine whose ID a guarded device holds must still hear so, to take
++                        // another ID.
++                        if udp_seal::held_by_another(&self.pm, &rk, &ip).await {
++                            send_rk_res(socket, addr, UUID_MISMATCH).await?;
++                        }
++                        return Ok(());
++                    };
++                    socket.set_proven(admitted.proven());
++                    let id = rk.id;
++                    let seal_id = id.clone();
++                    // The seal follows a refused registration too: the answer tells the device
++                    // that its proof is held.
++                    let res: ResultType<()> = async {
+                     if id.len() < 6 || id.len() > MAX_PEER_ID_LEN {
+                         return send_rk_res(socket, addr, UUID_MISMATCH).await;
+                     } else if !self.check_ip_blocker(&ip, &id).await {
+@@ -525,7 +570,11 @@ impl RendezvousServer {
+                         result: register_pk_response::Result::OK.into(),
+                         ..Default::default()
+                     });
+-                    socket.send(&msg_out, addr).await?
++                    socket.send(&msg_out, addr).await
++                    }
++                    .await;
++                    udp_seal::record(&self.pm, &seal_id, addr, sealed.as_ref(), admitted).await;
++                    res?
+                 }
+                 Some(rendezvous_message::Union::PunchHoleRequest(ph)) => {
+                     // UDP PunchHoleRequest is intentionally unsupported.
+@@ -608,8 +657,7 @@ impl RendezvousServer {
+                     if let Some(peer) = self.pm.get_in_memory(&rf.id).await {
+                         let mut msg_out = RendezvousMessage::new();
+                         msg_out.set_request_relay(relay_request_for_peer(rf, addr));
+-                        let peer_addr = peer.read().await.socket_addr;
+-                        self.tx.send(Data::Msg(msg_out.into(), peer_addr)).ok();
++                        self.send_to_peer(msg_out, &*peer.read().await).ok();
+                     }
+                     return true;
+                 }
+@@ -681,7 +729,7 @@ impl RendezvousServer {
+         &mut self,
+         id: String,
+         socket_addr: SocketAddr,
+-        socket: &mut FramedSocket,
++        socket: &mut ReplySocket<'_>,
+     ) -> ResultType<()> {
+         let (request_pk, ip_change) = if let Some(old) = self.pm.get_in_memory(&id).await {
+             let mut old = old.write().await;
+@@ -961,15 +1009,28 @@ impl RendezvousServer {
+         key: &str,
+         ws: bool,
+     ) -> ResultType<()> {
++        let id = ph.id.clone();
+         let (msg, to_addr) = self.handle_punch_hole_request(addr, ph, key, ws).await?;
+         if let Some(addr) = to_addr {
+-            self.tx.send(Data::Msg(msg.into(), addr))?;
++            match self.pm.get_in_memory(&id).await {
++                Some(peer) => self.send_to_peer(msg, &*peer.read().await)?,
++                None => self.tx.send(Data::Msg(msg.into(), addr))?,
++            }
+         } else {
+             self.send_to_tcp_sync(msg, addr).await?;
+         }
+         Ok(())
+     }
+ 
++    /// Pushes `msg` to where `peer` is registered, sealed if its route points at its seal.
++    fn send_to_peer(&self, msg: RendezvousMessage, peer: &Peer) -> ResultType<()> {
++        self.tx.send(match udp_seal::push_key(peer) {
++            Some(key_id) => Data::SealedMsg(msg.into(), peer.socket_addr, key_id),
++            None => Data::Msg(msg.into(), peer.socket_addr),
++        })?;
++        Ok(())
++    }
++
+     #[inline]
+     async fn handle_udp_punch_hole_request(
+         &mut self,
+@@ -1447,7 +1508,7 @@ async fn test_hbbs(addr: SocketAddr) -> ResultType<()> {
+ 
+ #[inline]
+ async fn send_rk_res(
+-    socket: &mut FramedSocket,
++    socket: &mut ReplySocket<'_>,
+     addr: SocketAddr,
+     res: register_pk_response::Result,
+ ) -> ResultType<()> {
+@@ -1491,6 +1552,21 @@ async fn forward_udp(
+     socket.send(msg, addr).await
+ }
+ 
++async fn forward_sealed(
++    socket: &mut FramedSocket,
++    msg: &RendezvousMessage,
++    addr: SocketAddr,
++    key_id: u64,
++) -> ResultType<()> {
++    let overhead = hbb_common::udp_seal::PUSH_OVERHEAD as u64;
++    if msg.compute_size() + overhead > MAX_UDP_PAYLOAD {
++        log::debug!("dropped a forward too large for a datagram, to {addr:?}");
++        return Ok(());
++    }
++    let reply = hbb_common::udp_seal::Reply::push(key_id);
++    ReplySocket::new(socket, Some(reply)).send(msg, addr).await
++}
++
+ #[inline]
+ async fn create_tcp_listener(bind_addr: Option<IpAddr>, port: i32) -> ResultType<TcpListener> {
+     let s = listen_tcp(bind_addr, port as _).await?;
+@@ -1531,6 +1607,139 @@ mod tests {
+         );
+     }
+ 
++    #[hbb_common::tokio::test]
++    async fn forward_sealed_skips_a_message_that_outgrows_a_datagram_once_sealed() {
++        let _ = crate::udp_seal::tests::set_test_key();
++        let mut socket = FramedSocket::new("127.0.0.1:0").await.unwrap();
++        let mut msg = RendezvousMessage::new();
++        msg.set_punch_hole(PunchHole {
++            socket_addr: vec![0; 65_490].into(),
++            ..Default::default()
++        });
++        assert!(msg.compute_size() <= MAX_UDP_PAYLOAD);
++        let addr = "127.0.0.1:9".parse().unwrap();
++        assert!(forward_sealed(&mut socket, &msg, addr, 1).await.is_ok());
++    }
++
++    #[hbb_common::tokio::test]
++    async fn a_device_is_answered_and_pushed_to_sealed_only_if_it_seals() {
++        use hbb_common::{tokio::net::UdpSocket, udp_seal::ClientSeal};
++        type Seal = Option<ClientSeal>;
++
++        let db = std::env::temp_dir().join(format!("hbbs-seal-{}.sqlite3", std::process::id()));
++        std::env::set_var("DB_URL", &db);
++        let (tx, mut pushes) = mpsc::unbounded_channel::<Data>();
++        let mut rs = RendezvousServer {
++            tcp_punch: Default::default(),
++            pm: PeerMap::new().await.unwrap(),
++            tx,
++            relay_servers: Default::default(),
++            relay_servers0: Default::default(),
++            rendezvous_servers: Default::default(),
++            inner: Arc::new(Inner {
++                serial: 0,
++                version: Default::default(),
++                software_url: Default::default(),
++                mask: None,
++                local_ip: Default::default(),
++                sk: None,
++            }),
++        };
++        let mut socket = FramedSocket::new("127.0.0.1:0").await.unwrap();
++
++        async fn heard(at: &UdpSocket) -> Option<Vec<u8>> {
++            let mut buf = [0; 1024];
++            let n = tokio::time::timeout(Duration::from_millis(500), at.recv(&mut buf)).await;
++            n.ok().map(|n| buf[..n.unwrap()].to_vec())
++        }
++        async fn ask(
++            rs: &mut RendezvousServer,
++            socket: &mut FramedSocket,
++            at: &UdpSocket,
++            seal: &mut Seal,
++            msg: &RendezvousMessage,
++        ) -> (usize, RendezvousMessage) {
++            let mut sent = msg.write_to_bytes().unwrap();
++            if let Some(seal) = seal.as_mut() {
++                sent = seal.seal(&sent).unwrap();
++            }
++            let from = at.local_addr().unwrap();
++            rs.handle_udp(&BytesMut::from(&sent[..]), from, socket, "")
++                .await
++                .unwrap();
++            let mut answer = heard(at).await.expect("an answer");
++            if let Some(seal) = seal.as_mut() {
++                answer = seal.open(&answer).expect("sealed");
++            }
++            let answer = RendezvousMessage::parse_from_bytes(&answer).unwrap();
++            (sent.len(), answer)
++        }
++        fn register_peer(id: &str) -> RendezvousMessage {
++            let mut msg = RendezvousMessage::new();
++            msg.set_register_peer(RegisterPeer {
++                id: id.to_owned(),
++                ..Default::default()
++            });
++            msg
++        }
++
++        let server_pk = crate::udp_seal::tests::set_test_key();
++        for (id, seals) in [("seal-test-1", true), ("seal-test-2", false)] {
++            let at = UdpSocket::bind("127.0.0.1:0").await.unwrap();
++            let (pk, sk) = sign::gen_keypair();
++            let mut seal = seals.then(|| ClientSeal::new(&server_pk, Some(sk)).unwrap());
++            if let Some(seal) = seal.as_mut() {
++                let hello = seal.hello(b"").unwrap();
++                let from = at.local_addr().unwrap();
++                rs.handle_udp(&BytesMut::from(&hello[..]), from, &mut socket, "")
++                    .await
++                    .unwrap();
++                assert_eq!(seal.open(&heard(&at).await.unwrap()).unwrap(), b"");
++            }
++
++            let (rs, socket, seal) = (&mut rs, &mut socket, &mut seal);
++            let (_, answer) = ask(rs, socket, &at, seal, &register_peer(id)).await;
++            assert!(answer.register_peer_response().request_pk);
++            let mut msg = RendezvousMessage::new();
++            msg.set_register_pk(RegisterPk {
++                id: id.to_owned(),
++                uuid: b"uuid".to_vec().into(),
++                pk: pk.as_ref().to_vec().into(),
++                ..Default::default()
++            });
++            let (_, answer) = ask(rs, socket, &at, seal, &msg).await;
++            assert!(answer.has_register_pk_response());
++            let (first, answer) = ask(rs, socket, &at, seal, &register_peer(id)).await;
++            assert!(!answer.register_peer_response().request_pk);
++            let (next, _) = ask(rs, socket, &at, seal, &register_peer(id)).await;
++            assert_eq!(next < first, seals, "its proof is held, so it is not sent again");
++
++            let elsewhere = UdpSocket::bind("127.0.0.1:0").await.unwrap();
++            let (_, answer) = ask(rs, socket, &elsewhere, &mut None, &register_peer(id)).await;
++            assert_eq!(answer.register_peer_response().request_pk, seals);
++
++            let peer = rs.pm.get_in_memory(id).await.unwrap();
++            let mut msg = RendezvousMessage::new();
++            msg.set_punch_hole(Default::default());
++            rs.send_to_peer(msg.clone(), &*peer.read().await).unwrap();
++            let pushed = match pushes.recv().await.unwrap() {
++                Data::SealedMsg(msg, to, key_id) if seals => {
++                    assert_eq!(to, at.local_addr().unwrap());
++                    forward_sealed(socket, &msg, to, key_id).await.unwrap();
++                    seal.as_mut().unwrap().open(&heard(&at).await.unwrap())
++                }
++                Data::Msg(msg, to) if !seals => {
++                    forward_udp(socket, &msg, to).await.unwrap();
++                    heard(&elsewhere).await
++                }
++                other => panic!("{other:?}"),
++            };
++            let pushed = RendezvousMessage::parse_from_bytes(&pushed.unwrap()).unwrap();
++            assert_eq!(pushed, msg);
++        }
++        std::fs::remove_file(db).ok();
++    }
++
+     #[test]
+     fn max_message_kb_falls_back_to_default_and_is_capped() {
+         assert_eq!(max_message_kb(""), DEFAULT_MAX_MESSAGE_KB);
+diff --git a/src/udp_seal.rs b/src/udp_seal.rs
+new file mode 100644
+index 0000000..039ccce
+--- /dev/null
++++ b/src/udp_seal.rs
+@@ -0,0 +1,938 @@
++//! The server side of `hbb_common::udp_seal`: the process secret, the hello budget and each peer's
++//! seal. A seal the device proved guards the route while the device keeps registering under it, so
++//! neither plaintext nor an unproven session can move the route then.
++use crate::peer::{Peer, PeerMap};
++use hbb_common::{
++    protobuf::Message as _,
++    rendezvous_proto::{RegisterPk, RendezvousMessage},
++    udp::FramedSocket,
++    udp_seal::{self, Opened, ReplayWindow, Reply, ServerKey},
++    ResultType,
++};
++use sodiumoxide::{
++    crypto::{generichash, sign},
++    randombytes::randombytes_into,
++    utils::memcmp,
++};
++use std::{
++    net::{IpAddr, SocketAddr},
++    sync::{
++        atomic::{AtomicU64, Ordering},
++        Mutex, OnceLock, RwLock,
++    },
++    time::{Duration, Instant},
++};
++
++const CAPS: u8 = udp_seal::CAP_PUSHES_SEALED;
++
++/// Hellos share the one UDP thread at about 0.1 ms each, and 0.1 more for their proofs, on a cloud
++/// core: this and as many cookied ones keep a flood to under half of it.
++const MAX_HELLOS_PER_SEC: u32 = 1_000;
++/// One address's share of the hellos a valid cookie lets in, so that none takes them all.
++const PER_ADDR_HELLOS_PER_SEC: u32 = 100;
++/// Budgets are counted per window this long, so the hellos a flood gets in come in bursts too short
++/// to fill the socket's buffer and drop what arrives behind them.
++const WINDOW_MS: u64 = 10;
++const ADDR_BUCKETS: usize = 4096;
++/// The cookie secret changes this often, and the one before it is still taken (WireGuard's).
++const COOKIE_SECS: u64 = 120;
++const COOKIE_LABEL: &[u8] = b"rustdesk udp seal cookie";
++const BUCKET_LABEL: &[u8] = b"rustdesk udp seal bucket";
++/// Ed25519 checks a hello can buy: two for an ID another machine turns out to hold, by its
++/// RegisterPeer and its RegisterPk, and one for the ID the device takes instead.
++const PROOF_TRIES: u64 = 3;
++/// One check for each hello the two budgets let in, counted per window as they are: a flood
++/// cannot save up sessions and spend their tries at once.
++const MAX_PROOFS_PER_SEC: u32 = 2 * MAX_HELLOS_PER_SEC;
++/// Sessions tracked at once; a slot is reused only after this many newer sessions.
++const PROOF_SLOTS: usize = 1 << 17;
++/// As long as hbbs counts a peer online after its last registration: two heartbeats.
++const GUARD: Duration = Duration::from_secs(30);
++
++static KEY: RwLock<Option<ServerKey>> = RwLock::new(None);
++static MASTER: OnceLock<[u8; 32]> = OnceLock::new();
++static EPOCH: OnceLock<Instant> = OnceLock::new();
++static GATE: Mutex<Gate> = Mutex::new(Gate::new());
++static TRIES: Mutex<[u64; PROOF_SLOTS]> = Mutex::new([0; PROOF_SLOTS]);
++static PROOFS: Mutex<(u64, u32)> = Mutex::new((0, 0));
++// Both only ever grow, process-wide: a key id is never handed out twice under one master, and
++// a push never reuses a packet number under any key.
++static NEXT_KEY_ID: AtomicU64 = AtomicU64::new(1);
++static NEXT_PN: AtomicU64 = AtomicU64::new(0);
++
++/// A peer's latest sealed registration.
++#[derive(Debug)]
++pub(crate) struct PeerSeal {
++    addr: SocketAddr,
++    key_id: u64,
++    window: ReplayWindow,
++    /// The route points at `addr` and the device there still seals.
++    active: bool,
++    /// The device proved this session.
++    proven: bool,
++    seen: Instant,
++}
++
++impl PeerSeal {
++    fn guards(&self, now: Instant) -> bool {
++        self.active && self.proven && now.duration_since(self.seen) < GUARD
++    }
++}
++
++/// What admitting a registration learned for `record`: whether the device proved its session.
++pub(crate) struct Admitted(bool);
++
++impl Admitted {
++    /// For the answer, so the device stops sending a proof the session no longer needs.
++    pub(crate) fn proven(&self) -> bool {
++        self.0
++    }
++}
++
++pub(crate) enum UdpIn {
++    Plain,
++    /// The reply seals the welcome. What a hello carried is left out: anyone can replay one.
++    Hello(Reply),
++    Sealed(Opened, Reply),
++    /// A hello past the budget: the cookie reply to send back as it is.
++    Cookie(Vec<u8>),
++    Drop,
++}
++
++/// What a hello needs to get its X25519: room in a budget, and past it a cookie.
++struct Gate {
++    hellos: (u64, u32),
++    cookied: (u64, u32),
++    per_addr: [(u64, u32); ADDR_BUCKETS],
++    epoch: u64,
++    secret: [u8; 32],
++    previous: [u8; 32],
++}
++
++enum HelloIn {
++    Take,
++    Cookie([u8; 16]),
++    Drop,
++}
++
++impl Gate {
++    const fn new() -> Self {
++        Self {
++            hellos: (0, 0),
++            cookied: (0, 0),
++            per_addr: [(0, 0); ADDR_BUCKETS],
++            epoch: u64::MAX,
++            secret: [0; 32],
++            previous: [0; 32],
++        }
++    }
++
++    fn rotate(&mut self, now: u64) {
++        let epoch = now / COOKIE_SECS;
++        if epoch == self.epoch {
++            return;
++        }
++        if self.epoch.checked_add(1) == Some(epoch) {
++            self.previous = self.secret;
++        } else {
++            randombytes_into(&mut self.previous);
++        }
++        randombytes_into(&mut self.secret);
++        self.epoch = epoch;
++    }
++
++    fn cookie(&self, secret: &[u8; 32], from: IpAddr) -> Option<[u8; 16]> {
++        mac(secret, COOKIE_LABEL, &addr_bytes(from, false))
++    }
++
++    fn bucket(&self, from: IpAddr) -> usize {
++        mac(&self.secret, BUCKET_LABEL, &addr_bytes(from, true)).map_or(0, |m| {
++            u16::from_be_bytes([m[0], m[1]]) as usize % ADDR_BUCKETS
++        })
++    }
++}
++
++fn mac(key: &[u8; 32], label: &[u8], data: &[u8]) -> Option<[u8; 16]> {
++    let mut state = generichash::State::new(Some(16), Some(key)).ok()?;
++    state.update(label).ok()?;
++    state.update(data).ok()?;
++    state.finalize().ok()?.as_ref().try_into().ok()
++}
++
++/// An IPv4 address, bare or mapped, is its four bytes; an IPv6 one is counted by its /64.
++fn addr_bytes(ip: IpAddr, counted: bool) -> Vec<u8> {
++    match ip {
++        IpAddr::V4(v4) => v4.octets().to_vec(),
++        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
++            Some(v4) => v4.octets().to_vec(),
++            None => v6.octets()[..if counted { 8 } else { 16 }].to_vec(),
++        },
++    }
++}
++
++fn admit_hello(hello: &[u8], from: IpAddr, ms: u64, gate: &mut Gate) -> HelloIn {
++    gate.rotate(ms / 1000);
++    let window = ms / WINDOW_MS;
++    let cookie = udp_seal::hello_cookie(hello);
++    let valid = cookie.is_some_and(|c| {
++        [gate.secret, gate.previous]
++            .iter()
++            .any(|s| gate.cookie(s, from).is_some_and(|m| memcmp(&m, &c)))
++    });
++    if valid {
++        let bucket = gate.bucket(from);
++        let room = within(
++            &mut gate.per_addr[bucket],
++            window,
++            per_window(PER_ADDR_HELLOS_PER_SEC),
++        ) && within(&mut gate.cookied, window, per_window(MAX_HELLOS_PER_SEC));
++        return if room { HelloIn::Take } else { HelloIn::Drop };
++    }
++    if within(&mut gate.hellos, window, per_window(MAX_HELLOS_PER_SEC)) {
++        return HelloIn::Take;
++    }
++    match gate.cookie(&gate.secret, from) {
++        Some(cookie) => HelloIn::Cookie(cookie),
++        None => HelloIn::Drop,
++    }
++}
++
++/// Called where the signing key is set.
++pub(crate) fn set_key(sk: Option<&sign::SecretKey>) {
++    let master = *MASTER.get_or_init(|| {
++        let mut master = [0u8; 32];
++        randombytes_into(&mut master);
++        master
++    });
++    let key = sk.and_then(|sk| ServerKey::new(sk, master));
++    if key.is_none() {
++        hbb_common::log::info!("UDP sealing is off: the server has no key pair");
++    }
++    *KEY.write().unwrap() = key;
++}
++
++pub(crate) fn open(datagram: &[u8], from: IpAddr) -> UdpIn {
++    if !udp_seal::is_sealed(datagram) {
++        return UdpIn::Plain;
++    }
++    let key = KEY.read().unwrap();
++    let Some(key) = key.as_ref() else {
++        return UdpIn::Drop;
++    };
++    if udp_seal::is_hello(datagram) {
++        let ms = EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64;
++        match admit_hello(datagram, from, ms, &mut GATE.lock().unwrap()) {
++            HelloIn::Take => {}
++            HelloIn::Cookie(cookie) => {
++                return udp_seal::cookie_reply(datagram, cookie).map_or(UdpIn::Drop, UdpIn::Cookie)
++            }
++            HelloIn::Drop => return UdpIn::Drop,
++        }
++    }
++    match key.open(datagram, || NEXT_KEY_ID.fetch_add(1, Ordering::Relaxed)) {
++        Some((opened, reply)) if opened.pn.is_none() => UdpIn::Hello(reply),
++        Some((opened, reply)) => UdpIn::Sealed(opened, reply),
++        None => UdpIn::Drop,
++    }
++}
++
++pub(crate) fn seal(reply: &mut Reply, payload: &[u8]) -> Option<Vec<u8>> {
++    KEY.read()
++        .unwrap()
++        .as_ref()?
++        .seal(reply, CAPS, payload, || {
++            NEXT_PN.fetch_add(1, Ordering::Relaxed)
++        })
++}
++
++/// The UDP socket for the answers to one datagram, or for a push: a sealed one is answered sealed.
++pub(crate) struct ReplySocket<'a> {
++    socket: &'a mut FramedSocket,
++    reply: Option<Reply>,
++}
++
++impl<'a> ReplySocket<'a> {
++    pub(crate) fn new(socket: &'a mut FramedSocket, reply: Option<Reply>) -> Self {
++        Self { socket, reply }
++    }
++
++    pub(crate) fn set_proven(&mut self, proven: bool) {
++        if let Some(reply) = self.reply.as_mut() {
++            reply.set_proven(proven);
++        }
++    }
++
++    pub(crate) async fn send(
++        &mut self,
++        msg: &RendezvousMessage,
++        addr: SocketAddr,
++    ) -> ResultType<()> {
++        match self.reply.as_mut() {
++            Some(reply) => match seal(reply, &msg.write_to_bytes()?) {
++                Some(sealed) => self.socket.send_bytes(sealed.into(), addr).await,
++                None => Ok(()),
++            },
++            None => self.socket.send(msg, addr).await,
++        }
++    }
++}
++
++/// Whether session `key_id` may have its proof checked once more. A slot holds the newest key id to
++/// use it and its count; key ids only grow, so a session whose slot a newer one took has none.
++/// `budget` is asked only for a session with a try left, and one it refuses keeps that try.
++fn try_proof(slots: &mut [u64], key_id: u64, budget: impl FnOnce() -> bool) -> bool {
++    let slot = &mut slots[(key_id % slots.len() as u64) as usize];
++    let (owner, used) = (*slot >> 2, *slot & 3);
++    if owner > key_id {
++        return false;
++    }
++    let used = if owner == key_id { used } else { 0 };
++    if used >= PROOF_TRIES || !budget() {
++        return false;
++    }
++    *slot = key_id << 2 | (used + 1);
++    true
++}
++
++fn proof_budget() -> bool {
++    let window = EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64 / WINDOW_MS;
++    within(
++        &mut PROOFS.lock().unwrap(),
++        window,
++        per_window(MAX_PROOFS_PER_SEC),
++    )
++}
++
++const fn per_window(per_sec: u32) -> u32 {
++    (per_sec as u64 * WINDOW_MS / 1000) as u32
++}
++
++fn within(count: &mut (u64, u32), now: u64, max: u32) -> bool {
++    if count.0 != now {
++        *count = (now, 0);
++    }
++    count.1 = count.1.saturating_add(1);
++    count.1 <= max
++}
++
++/// Whether to process a registration for `id`, `None` to drop it. Where it came from does not
++/// matter: a sender on the device's LAN can forge that. One admitted under the device's seal moves
++/// the route to wherever it came from, as an authenticated packet moves a WireGuard endpoint.
++pub(crate) async fn admit(pm: &PeerMap, id: &str, opened: Option<&Opened>) -> Option<Admitted> {
++    match pm.get_in_memory(id).await {
++        Some(peer) => admit_peer(&*peer.read().await, opened, Instant::now(), |key_id| {
++            try_proof(&mut TRIES.lock().unwrap()[..], key_id, proof_budget)
++        }),
++        None => Some(Admitted(false)),
++    }
++}
++
++/// After a registration has been processed: the seal follows it, see `record_peer`.
++pub(crate) async fn record(
++    pm: &PeerMap,
++    id: &str,
++    addr: SocketAddr,
++    opened: Option<&Opened>,
++    admitted: Admitted,
++) {
++    if let Some(peer) = pm.get_in_memory(id).await {
++        record_peer(&*peer.read().await, addr, opened, admitted, Instant::now());
++    }
++}
++
++/// Whether the RegisterPeer `admit` refused was kept out by the ID's guard, so its sender is told
++/// to send its key as on master and hears from that whether it is another machine. The device's
++/// own replayed or retired registrations are not answered.
++pub(crate) async fn guard_refused(pm: &PeerMap, id: &str, opened: Option<&Opened>) -> bool {
++    match pm.get_in_memory(id).await {
++        Some(peer) => guard_refuses(&*peer.read().await, opened, Instant::now()),
++        None => false,
++    }
++}
++
++fn guard_refuses(peer: &Peer, opened: Option<&Opened>, now: Instant) -> bool {
++    let seal = peer.udp_seal.lock().unwrap();
++    seal.as_ref()
++        .is_some_and(|s| s.guards(now) && opened.map_or(true, |o| o.key_id > s.key_id))
++}
++
++/// Whether `id` is on record for another machine than the one sending this RegisterPk.
++pub(crate) async fn held_by_another(pm: &PeerMap, rk: &RegisterPk, ip: &str) -> bool {
++    match pm.get_in_memory(&rk.id).await {
++        Some(peer) => another_machine(&*peer.read().await, &rk.uuid, &rk.pk, ip),
++        None => false,
++    }
++}
++
++// The rule the RegisterPk handler answers UUID_MISMATCH by.
++fn another_machine(peer: &Peer, uuid: &[u8], pk: &[u8], ip: &str) -> bool {
++    if peer.uuid.is_empty() {
++        return false;
++    }
++    peer.uuid != uuid || (peer.info.ip != ip && peer.pk != pk)
++}
++
++/// The key id to seal a push to `peer` under, if its route still points at its seal.
++pub(crate) fn push_key(peer: &Peer) -> Option<u64> {
++    let addr = peer.socket_addr;
++    let seal = peer.udp_seal.lock().unwrap();
++    seal.as_ref()
++        .filter(|s| s.active && s.addr == addr)
++        .map(|s| s.key_id)
++}
++
++fn admit_peer(
++    peer: &Peer,
++    opened: Option<&Opened>,
++    now: Instant,
++    mut try_proof: impl FnMut(u64) -> bool,
++) -> Option<Admitted> {
++    let mut seal = peer.udp_seal.lock().unwrap();
++    let guard = seal.as_ref().is_some_and(|s| s.guards(now));
++    let opened = match opened {
++        None => return (!guard).then_some(Admitted(false)),
++        Some(opened) => opened,
++    };
++    let pn = opened.pn?;
++    // Not checked again once the seal's session is proven, nor past the session's tries.
++    let mut proven = || {
++        opened.carries_proof()
++            && peer.pk.len() == sign::PUBLICKEYBYTES
++            && try_proof(opened.key_id)
++            && opened.proven_by(&peer.pk)
++    };
++    match seal.as_mut() {
++        Some(s) if opened.key_id < s.key_id => None,
++        Some(s) if opened.key_id == s.key_id => {
++            s.window.accept(pn).then(|| Admitted(s.proven || proven()))
++        }
++        _ if guard => proven().then_some(Admitted(true)),
++        _ => Some(Admitted(proven())),
++    }
++}
++
++/// A registration becomes the seal where the route points at it, or anywhere once proven (a moved
++/// device must still RegisterPk). Data under a newer session switches to it, as WireGuard's
++/// responder waits for the first data; plaintext from the seal's address turns the seal off.
++fn record_peer(
++    peer: &Peer,
++    addr: SocketAddr,
++    opened: Option<&Opened>,
++    admitted: Admitted,
++    now: Instant,
++) {
++    let mut seal = peer.udp_seal.lock().unwrap();
++    let opened = match opened {
++        Some(opened) => opened,
++        None => {
++            if let Some(s) = seal.as_mut().filter(|s| s.addr == addr) {
++                s.active = false;
++            }
++            return;
++        }
++    };
++    let routed = peer.socket_addr == addr;
++    match seal.as_mut() {
++        Some(s) if opened.key_id == s.key_id => {
++            s.proven |= admitted.0;
++            if routed {
++                s.addr = addr;
++                s.active = true;
++                s.seen = now;
++            }
++        }
++        Some(s) if opened.key_id < s.key_id => {}
++        _ if routed || admitted.0 => {
++            // What the session sent before went unrecorded: it counts as seen.
++            let mut window = ReplayWindow::default();
++            if let Some(pn) = opened.pn {
++                for seen in pn.saturating_sub(1023)..=pn {
++                    window.accept(seen);
++                }
++            }
++            *seal = Some(Box::new(PeerSeal {
++                addr,
++                key_id: opened.key_id,
++                window,
++                active: routed,
++                proven: admitted.0,
++                seen: now,
++            }));
++        }
++        _ => {}
++    }
++}
++
++#[cfg(test)]
++pub(crate) mod tests {
++    use super::*;
++    use hbb_common::udp_seal::ClientSeal;
++
++    /// `KEY` is process-wide and tests run in parallel: each one that sets it sets this key.
++    pub(crate) fn set_test_key() -> sign::PublicKey {
++        static PAIR: OnceLock<(sign::PublicKey, sign::SecretKey)> = OnceLock::new();
++        let (pk, sk) = PAIR.get_or_init(sign::gen_keypair);
++        set_key(Some(sk));
++        *pk
++    }
++
++    fn guarded(peer: &Peer, now: Instant) -> bool {
++        admit_peer(peer, None, now, |_| false).is_none()
++    }
++
++    struct Device {
++        server: ServerKey,
++        server_pk: sign::PublicKey,
++        sk: sign::SecretKey,
++        peer: Peer,
++    }
++
++    impl Device {
++        fn at(addr: &str) -> (Self, SocketAddr) {
++            let (server_pk, server_sk) = sign::gen_keypair();
++            let (pk, sk) = sign::gen_keypair();
++            let mut peer = Peer::default();
++            peer.pk = pk.as_ref().to_vec().into();
++            let addr = addr.parse().unwrap();
++            peer.socket_addr = addr;
++            let server = ServerKey::new(&server_sk, [3u8; 32]).unwrap();
++            (
++                Self {
++                    server,
++                    server_pk,
++                    sk,
++                    peer,
++                },
++                addr,
++            )
++        }
++
++        // A client of this server; `proven` says whether it holds the device's key.
++        fn client(&self, proven: bool) -> ClientSeal {
++            ClientSeal::new(&self.server_pk, proven.then(|| self.sk.clone())).unwrap()
++        }
++
++        fn open(&self, datagram: &[u8], key_id: u64) -> Opened {
++            self.server.open(datagram, || key_id).unwrap().0
++        }
++
++        // A client with a session under `key_id`.
++        fn session(&self, proven: bool, key_id: u64) -> ClientSeal {
++            let mut client = self.client(proven);
++            let hello = client.seal(b"").unwrap();
++            let (_, mut reply) = self.server.open(&hello, || key_id).unwrap();
++            let welcome = self.server.seal(&mut reply, 0, b"", || 0).unwrap();
++            client.open(&welcome).unwrap();
++            client
++        }
++
++        // A registration under the client's session.
++        fn data(&self, client: &mut ClientSeal) -> Opened {
++            self.open(&client.seal(b"r").unwrap(), 0)
++        }
++
++        fn admit(&self, opened: Option<&Opened>, now: Instant) -> bool {
++            admit_peer(&self.peer, opened, now, |_| true).is_some()
++        }
++
++        // Admits, then records as if the registration were processed.
++        fn register(&self, addr: SocketAddr, opened: Option<&Opened>, now: Instant) -> bool {
++            match admit_peer(&self.peer, opened, now, |_| true) {
++                Some(admitted) => {
++                    record_peer(&self.peer, addr, opened, admitted, now);
++                    true
++                }
++                None => false,
++            }
++        }
++    }
++
++    #[test]
++    fn a_peer_that_never_sealed_holds_no_seal() {
++        let held = std::mem::size_of_val(&Peer::default().udp_seal);
++        assert!(held < std::mem::size_of::<PeerSeal>(), "{held} bytes");
++    }
++
++    #[test]
++    fn a_sealed_registration_the_routing_accepts_seals_pushes_and_refuses_its_replays() {
++        let (d, addr) = Device::at("10.0.0.1:5000");
++        let now = Instant::now();
++        let mut client = d.session(false, 5);
++        let first = client.seal(b"r").unwrap();
++        assert!(d.register(addr, Some(&d.open(&first, 0)), now));
++        assert_eq!(push_key(&d.peer), Some(5));
++        assert!(!d.admit(Some(&d.open(&first, 0)), now), "a replay");
++        assert!(d.admit(Some(&d.data(&mut client)), now));
++        let mut older = d.session(false, 4);
++        assert!(
++            !d.admit(Some(&d.data(&mut older)), now),
++            "an older socket's key"
++        );
++    }
++
++    #[test]
++    fn a_registration_in_a_hello_is_dropped() {
++        let (d, addr) = Device::at("10.0.0.1:5000");
++        let now = Instant::now();
++        let hello = d.client(true).hello(b"r").unwrap();
++        assert!(!d.register(addr, Some(&d.open(&hello, 1)), now));
++        assert_eq!(push_key(&d.peer), None);
++    }
++
++    #[test]
++    fn a_new_session_takes_the_pushes_once_it_is_used() {
++        let (d, addr) = Device::at("10.0.0.1:5000");
++        let now = Instant::now();
++        let mut client = d.session(true, 5);
++        assert!(d.register(addr, Some(&d.data(&mut client)), now));
++        let (_, mut reply) = d.server.open(&client.hello(b"").unwrap(), || 6).unwrap();
++        assert_eq!(push_key(&d.peer), Some(5), "its welcome may be lost");
++        assert!(
++            d.register(addr, Some(&d.data(&mut client)), now),
++            "the old session goes on"
++        );
++        assert!(client
++            .open(&d.server.seal(&mut reply, 0, b"", || 0).unwrap())
++            .is_some());
++        assert!(d.register(addr, Some(&d.data(&mut client)), now));
++        assert_eq!(push_key(&d.peer), Some(6));
++    }
++
++    #[test]
++    fn an_unproven_registration_from_another_address_binds_nothing() {
++        let (d, _) = Device::at("10.0.0.1:5000");
++        let mut client = d.session(false, 5);
++        let data = d.data(&mut client);
++        d.register(
++            "10.0.0.2:5000".parse().unwrap(),
++            Some(&data),
++            Instant::now(),
++        );
++        assert_eq!(push_key(&d.peer), None);
++        let mut older = d.session(false, 4);
++        assert!(d.admit(Some(&d.data(&mut older)), Instant::now()));
++    }
++
++    #[test]
++    fn what_a_session_sent_before_its_seal_is_refused_as_a_replay() {
++        let (d, addr) = Device::at("10.0.0.1:5000");
++        let now = Instant::now();
++        let mut client = d.session(true, 5);
++        let early = client.seal(b"r").unwrap();
++        assert!(d.register(addr, Some(&d.data(&mut client)), now));
++        assert!(!d.admit(Some(&d.open(&early, 0)), now));
++        assert!(d.admit(Some(&d.data(&mut client)), now));
++    }
++
++    #[test]
++    fn a_rebound_nat_port_moves_the_seal_with_the_routing() {
++        let (mut d, addr) = Device::at("10.0.0.1:5000");
++        let now = Instant::now();
++        let mut client = d.session(false, 5);
++        d.register(addr, Some(&d.data(&mut client)), now);
++        let moved: SocketAddr = "10.0.0.1:6000".parse().unwrap();
++        d.peer.socket_addr = moved;
++        assert_eq!(
++            push_key(&d.peer),
++            None,
++            "never sealed to an address it did not come from"
++        );
++        d.register(moved, Some(&d.data(&mut client)), now);
++        assert_eq!(push_key(&d.peer), Some(5));
++    }
++
++    #[test]
++    fn plaintext_from_the_sealed_address_stops_sealed_pushes_but_not_the_replay_check() {
++        let (d, addr) = Device::at("10.0.0.1:5000");
++        let now = Instant::now();
++        let mut client = d.session(false, 5);
++        let first = client.seal(b"r").unwrap();
++        d.register(addr, Some(&d.open(&first, 0)), now);
++        d.register("10.0.0.1:6000".parse().unwrap(), None, now);
++        assert_eq!(
++            push_key(&d.peer),
++            Some(5),
++            "plaintext from elsewhere changes nothing"
++        );
++        d.register(addr, None, now);
++        assert_eq!(push_key(&d.peer), None);
++        assert!(!d.admit(Some(&d.open(&first, 0)), now));
++    }
++
++    #[test]
++    fn a_seal_the_device_proved_holds_its_route_against_everyone_else() {
++        let (d, addr) = Device::at("10.0.0.1:5000");
++        let now = Instant::now();
++        let mut device = d.session(true, 7);
++        let first = device.seal(b"r").unwrap();
++        assert!(d.register(addr, Some(&d.open(&first, 0)), now));
++        assert_eq!(push_key(&d.peer), Some(7));
++        assert!(!d.admit(None, now), "plaintext, from any address");
++        let mut unproven = d.session(false, 8);
++        assert!(
++            !d.admit(Some(&d.data(&mut unproven)), now),
++            "a newer session without the proof"
++        );
++        assert!(
++            !d.admit(Some(&d.open(&first, 0)), now),
++            "the registration replayed"
++        );
++        let mut older = d.session(true, 6);
++        assert!(!d.admit(Some(&d.data(&mut older)), now), "an older session");
++        let mut newer = d.session(true, 9);
++        assert!(
++            d.admit(Some(&d.data(&mut newer)), now),
++            "a newer one the device proved"
++        );
++        let later = now + GUARD + Duration::from_secs(1);
++        assert!(d.admit(None, later), "a device gone quiet guards nothing");
++    }
++
++    #[test]
++    fn a_proven_session_is_told_so_and_guards_without_its_proof() {
++        let (d, addr) = Device::at("10.0.0.1:5000");
++        let now = Instant::now();
++        let mut client = d.session(true, 5);
++        let mut pn = 0;
++        let mut register = |client: &mut ClientSeal, now: Instant| {
++            let data = d.data(client);
++            let admitted = admit_peer(&d.peer, Some(&data), now, |_| true).unwrap();
++            let mut reply = Reply::push(5);
++            reply.set_proven(admitted.proven());
++            record_peer(&d.peer, addr, Some(&data), admitted, now);
++            pn += 1;
++            let answer = d.server.seal(&mut reply, 0, b"", || pn).unwrap();
++            client.open(&answer).unwrap();
++            data.carries_proof()
++        };
++        assert!(register(&mut client, now));
++        let later = now + GUARD - Duration::from_secs(1);
++        assert!(!register(&mut client, later));
++        assert!(guarded(&d.peer, later + GUARD - Duration::from_secs(1)));
++    }
++
++    #[test]
++    fn a_refused_register_pk_is_from_another_machine_by_the_rule_of_master() {
++        let (mut d, _) = Device::at("10.0.0.1:5000");
++        let pk = d.peer.pk.clone();
++        assert!(!another_machine(&d.peer, b"new", b"key", "10.0.0.2"));
++        d.peer.uuid = b"its".to_vec().into();
++        d.peer.info.ip = "10.0.0.1".to_owned();
++        assert!(another_machine(&d.peer, b"other", &pk, "10.0.0.1"));
++        assert!(!another_machine(&d.peer, b"its", b"new key", "10.0.0.1"));
++        assert!(!another_machine(&d.peer, b"its", &pk, "10.0.0.2"));
++        assert!(
++            another_machine(&d.peer, b"its", b"new key", "10.0.0.2"),
++            "a clone keeps the machine id"
++        );
++    }
++
++    #[test]
++    fn a_register_peer_the_guard_refuses_is_told_unless_it_is_the_devices_own() {
++        let (d, addr) = Device::at("10.0.0.1:5000");
++        let now = Instant::now();
++        assert!(!guard_refuses(&d.peer, None, now));
++        let mut device = d.session(true, 5);
++        let registered = d.data(&mut device);
++        assert!(d.register(addr, Some(&registered), now));
++        assert!(guard_refuses(&d.peer, None, now), "plaintext");
++        let unproven = d.data(&mut d.session(false, 6));
++        assert!(guard_refuses(&d.peer, Some(&unproven), now));
++        assert!(
++            !guard_refuses(&d.peer, Some(&registered), now),
++            "the device's own registration, replayed"
++        );
++        let retired = d.data(&mut d.session(true, 4));
++        assert!(!guard_refuses(&d.peer, Some(&retired), now));
++        assert!(!guard_refuses(&d.peer, None, now + GUARD));
++    }
++
++    #[test]
++    fn a_session_gets_three_proof_checks() {
++        let (d, addr) = Device::at("10.0.0.1:5000");
++        let now = Instant::now();
++        let mut slots = [0u64; 8];
++        let register = |client: &mut ClientSeal, slots: &mut [u64]| {
++            let data = d.data(client);
++            let admitted =
++                admit_peer(&d.peer, Some(&data), now, |k| try_proof(slots, k, || true)).unwrap();
++            record_peer(&d.peer, addr, Some(&data), admitted, now);
++        };
++        let mut client = d.session(false, 7);
++        client.set_device(Some(sign::gen_keypair().1));
++        for _ in 0..3 {
++            register(&mut client, &mut slots);
++        }
++        client.set_device(Some(d.sk.clone()));
++        register(&mut client, &mut slots);
++        assert!(!guarded(&d.peer, now), "its checks are spent");
++        let mut device = d.session(true, 8);
++        register(&mut device, &mut slots);
++        assert!(guarded(&d.peer, now), "a new session gets its own");
++        let data = d.data(&mut device);
++        assert!(admit_peer(&d.peer, Some(&data), now, |_| panic!("checked again")).is_some());
++        assert!(
++            try_proof(&mut slots, 15, || true) && !try_proof(&mut slots, 7, || true),
++            "a slot a newer session took leaves the older one none"
++        );
++    }
++
++    #[test]
++    fn a_proof_check_past_the_budget_keeps_its_try() {
++        let mut slots = [0u64; 8];
++        assert!(!try_proof(&mut slots, 7, || false));
++        assert!((0..3).all(|_| try_proof(&mut slots, 7, || true)));
++        assert!(!try_proof(&mut slots, 7, || panic!(
++            "no try is left to budget"
++        )));
++    }
++
++    #[test]
++    fn a_device_that_moved_keeps_its_proven_session_until_its_route_follows() {
++        let (mut d, addr) = Device::at("10.0.0.1:5000");
++        let moved: SocketAddr = "10.0.0.2:5000".parse().unwrap();
++        let now = Instant::now();
++        let mut first = d.session(true, 1);
++        d.register(addr, Some(&d.data(&mut first)), now);
++        let mut device = d.session(true, 2);
++        let register_peer = d.data(&mut device);
++        assert!(
++            d.register(moved, Some(&register_peer), now),
++            "the route stays, as the IP changed"
++        );
++        assert_eq!(push_key(&d.peer), None);
++        assert!(
++            !d.admit(Some(&register_peer), now),
++            "the registration replayed"
++        );
++        let register_pk = d.data(&mut device);
++        assert!(d.admit(Some(&register_pk), now));
++        d.peer.socket_addr = moved;
++        record_peer(&d.peer, moved, Some(&register_pk), Admitted(true), now);
++        assert_eq!(push_key(&d.peer), Some(2));
++    }
++
++    #[test]
++    fn hellos_past_the_budget_are_dropped_until_the_next_window() {
++        let mut hellos = (0, 0);
++        let max = per_window(MAX_HELLOS_PER_SEC);
++        for _ in 0..max {
++            assert!(within(&mut hellos, 6_000, max));
++        }
++        assert!(!within(&mut hellos, 6_000, max));
++        assert!(within(&mut hellos, 6_001, max));
++    }
++
++    #[test]
++    fn a_hello_past_the_budget_gets_a_cookie_only_its_address_can_use() {
++        let mut client = ClientSeal::new(&sign::gen_keypair().0, None).unwrap();
++        let hello = client.seal(b"").unwrap();
++        let a: IpAddr = "10.0.0.1".parse().unwrap();
++        let mut gate = Gate::new();
++        let fill = |gate: &mut Gate, now| {
++            for _ in 0..per_window(MAX_HELLOS_PER_SEC) {
++                assert!(matches!(admit_hello(&hello, a, now, gate), HelloIn::Take));
++            }
++        };
++        let now = 60_000;
++        fill(&mut gate, now);
++        let HelloIn::Cookie(cookie) = admit_hello(&hello, a, now, &mut gate) else {
++            panic!("a hello past the budget gets a cookie");
++        };
++        let again = client
++            .on_cookie(&udp_seal::cookie_reply(&hello, cookie).unwrap())
++            .unwrap();
++        assert!(matches!(
++            admit_hello(&again, a, now, &mut gate),
++            HelloIn::Take
++        ));
++        let b = "10.0.0.2".parse().unwrap();
++        assert!(
++            matches!(admit_hello(&again, b, now, &mut gate), HelloIn::Cookie(_)),
++            "from another address"
++        );
++        let later = now + COOKIE_SECS * 1000;
++        fill(&mut gate, later);
++        assert!(
++            matches!(admit_hello(&again, a, later, &mut gate), HelloIn::Take),
++            "one rotation later"
++        );
++        let later = now + 2 * COOKIE_SECS * 1000;
++        fill(&mut gate, later);
++        assert!(
++            matches!(admit_hello(&again, a, later, &mut gate), HelloIn::Cookie(_)),
++            "two rotations later"
++        );
++    }
++
++    #[test]
++    fn one_address_cannot_take_all_the_hellos_cookies_let_in() {
++        let pk = sign::gen_keypair().0;
++        let mut gate = Gate::new();
++        let now = 60_000;
++        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
++        let junk = ClientSeal::new(&pk, None).unwrap().seal(b"").unwrap();
++        for _ in 0..per_window(MAX_HELLOS_PER_SEC) {
++            admit_hello(&junk, ip("10.0.0.9"), now, &mut gate);
++        }
++        let cookied = |gate: &mut Gate, from: IpAddr| {
++            let mut client = ClientSeal::new(&pk, None).unwrap();
++            let hello = client.seal(b"").unwrap();
++            let HelloIn::Cookie(cookie) = admit_hello(&hello, from, now, gate) else {
++                panic!("past the budget");
++            };
++            client
++                .on_cookie(&udp_seal::cookie_reply(&hello, cookie).unwrap())
++                .unwrap()
++        };
++        let a = ip("2001:db8::1");
++        let hello = cookied(&mut gate, a);
++        for _ in 0..per_window(PER_ADDR_HELLOS_PER_SEC) {
++            assert!(matches!(
++                admit_hello(&hello, a, now, &mut gate),
++                HelloIn::Take
++            ));
++        }
++        let same_64 = ip("2001:db8::2");
++        let hello = cookied(&mut gate, same_64);
++        assert!(matches!(
++            admit_hello(&hello, same_64, now, &mut gate),
++            HelloIn::Drop
++        ));
++        let other = (1..)
++            .map(|n| ip(&format!("2001:db8:{n:x}::1")))
++            .find(|&o| gate.bucket(o) != gate.bucket(a))
++            .unwrap();
++        let hello = cookied(&mut gate, other);
++        assert!(matches!(
++            admit_hello(&hello, other, now, &mut gate),
++            HelloIn::Take
++        ));
++    }
++
++    #[test]
++    fn a_hello_opens_and_its_reply_reaches_the_client() {
++        let pk = set_test_key();
++        let mut client = ClientSeal::new(&pk, None).unwrap();
++        let hello = client.seal(b"register").unwrap();
++        let from: IpAddr = "10.0.0.1".parse().unwrap();
++        let UdpIn::Hello(mut reply) = open(&hello, from) else {
++            panic!("a hello to this server opens, and what it carries is not handed on");
++        };
++        let welcome = seal(&mut reply, b"").unwrap();
++        assert_eq!(client.open(&welcome).unwrap(), b"");
++        assert_eq!(client.pushes_sealed(), CAPS != 0);
++        let data = client.seal(b"register").unwrap();
++        let UdpIn::Sealed(opened, mut reply) = open(&data, from) else {
++            panic!("data under the session opens");
++        };
++        assert_eq!(
++            (opened.pn, &opened.payload[..]),
++            (Some(0), &b"register"[..])
++        );
++        let answer = seal(&mut reply, b"registered").unwrap();
++        assert_eq!(client.open(&answer).unwrap(), b"registered");
++        assert!(matches!(open(b"\x00RZ\x01\x03garbage", from), UdpIn::Drop));
++        assert!(matches!(open(b"\x0a\x00", from), UdpIn::Plain));
++    }
++}

@@ -6,12 +6,12 @@ swap   <build> <mode> <n> <ramp> <other build>       it restarts as the other bu
 flood  <build> <mode> <n> <kind> <pps> <secs>        a flood while n devices register
 soak   <build> <mode> <n> <secs> <interval>          for hours, with CHURN
 capacity <build> <mode> <n> <step secs> <ms,ms,...>   the same devices register faster and faster
-PIN=1 keeps the server on two cores and the load on the other two. RMEM=<bytes> asks for a larger receive buffer. Processor time and memory are read from /proc every 5 s."""
+PIN=0-1:2-3 keeps the server on cores 0-1 and the load on 2-3. RMEM=<bytes> asks for a larger receive buffer. Processor time and memory are read from /proc every 5 s."""
 import os, re, shutil, signal, subprocess, sys, threading, time
 W = os.environ['W']; T = sys.argv[1]; BUILD, MODE, N = sys.argv[2], sys.argv[3], int(sys.argv[4])
 RUN = '/tmp/srv'; LOG = '/tmp/hbbs.log'; ADDR = '127.0.0.1:21116'; HZ = os.sysconf('SC_CLK_TCK')
 shutil.rmtree(RUN, ignore_errors=True); os.makedirs(RUN); open(LOG, 'w').close()
-PIN = {'srv': ['taskset', '-c', '0,1'], 'load': ['taskset', '-c', '2,3']} if os.environ.get('PIN') else {'srv': [], 'load': []}
+P = (os.environ.get('PIN') or '').split(':'); PIN = {'srv': ['taskset', '-c', P[0]], 'load': ['taskset', '-c', P[1]]} if len(P) == 2 else {'srv': [], 'load': []}
 srv = None; ended = None; samples = []; others = []; loads = []; stop = False
 def start():
     global srv
@@ -64,7 +64,7 @@ def done(p):
     return [l for l in out if re.match(r' *\d+s online', l)], [l for l in out if re.match('SUMMARY|TIMES', l)]
 start(); K = key(); time.sleep(3); threading.Thread(target=sample, daemon=True).start()
 CK = {'sealed': K, 'mixed': '~' + K}.get(MODE, '-')
-d0 = drops(); print('== %s%s' % (' '.join(sys.argv[1:]), ''.join(' %s=%s' % (k, os.environ[k]) for k in ('LOSS', 'DELAY', 'CHURN', 'RMEM') if os.environ.get(k))), flush=True)
+d0 = drops(); print('== %s%s' % (' '.join(sys.argv[1:]), ''.join(' %s=%s' % (k, os.environ[k]) for k in ('LOSS', 'DELAY', 'CHURN', 'RMEM', 'PIN') if os.environ.get(k))), flush=True)
 if T == 'scale':
     lines, end = done(load(sys.argv[6], sys.argv[5])); lines = lines[::4]
 elif T in ('storm', 'swap'):
