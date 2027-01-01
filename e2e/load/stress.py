@@ -19,7 +19,8 @@ srv = None; ended = None; samples = []; others = []; loads = []; stop = False
 def start():
     global srv
     args = PIN['srv'] + [W + '/hbbs-' + BUILD, '-r', '127.0.0.1:21117'] + (['-M', os.environ['RMEM']] if os.environ.get('RMEM') else [])
-    srv = subprocess.Popen(args, cwd=RUN, stdout=open(LOG, 'a'), stderr=subprocess.STDOUT)
+    # KEY is for the load tool: the server would take it for its -k, a public key only, and run without sealing.
+    srv = subprocess.Popen(args, cwd=RUN, env={k: v for k, v in os.environ.items() if k != 'KEY'}, stdout=open(LOG, 'a'), stderr=subprocess.STDOUT)
 def cpu(pid):
     f = open('/proc/%d/stat' % pid).read().rsplit(')', 1)[1].split()
     return (int(f[11]) + int(f[12])) / HZ

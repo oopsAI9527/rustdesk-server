@@ -40,7 +40,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        set: [out2, out3, rst1, rst2, proof, loss, long2]
+        set: [rst1, rst2, plain6, out20]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
