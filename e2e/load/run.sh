@@ -21,6 +21,11 @@ capacity) export PIN=1; L=6000,4000,3000,2000,1500,1000,700,500,350
 collapse) export PIN=1; for v in "after plain" "after sealed"; do one scale $v 200000 240 600; done; TEST_HBBS=no one scale after sealed 200000 240 900; one scale after sealed 150000 240 420;;
 stormbig) export PIN=1; for v in "after plain" "after sealed"; do one storm $v 100000 120; one storm $v 200000 240; done; TEST_HBBS=no one storm after sealed 200000 240;;
 smallbuf) sudo sysctl -qw net.core.rmem_default=212992; for R in 1 2; do four storm 50000 60; done;;
+p50|p100|p200) export PIN=1; case $1 in p50) N=50000; M=60; T=2;; p100) N=100000; M=120; T=1;; p200) N=200000; M=240; T=1;; esac; $W/sealload bench
+  for R in $(seq $T); do for v in "after sealed" "pool sealed" "keep sealed" "after plain"; do one storm $v $N $M; done; done;;
+free) $W/sealload bench; for v in "after sealed" "pool sealed" "keep sealed" "after plain"; do one storm $v 100000 120; done; for v in after pool; do one flood $v sealed 2000 hello 60000 60; one scale $v sealed 200000 240 480; done;;
+ended) for R in 1 2 3; do one scale after sealed 200000 240 480; done; TEST_HBBS=no one scale after sealed 200000 240 480;;
+smoke3) $W/sealload bench; for v in pool keep; do one storm $v sealed 2000 5; done;;
 smoke2) PIN=1 one capacity after sealed 2000 10 2000,1000,500;;
 esac
 echo "SET-$1-DONE"

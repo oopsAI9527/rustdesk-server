@@ -12,7 +12,7 @@ W = os.environ['W']; T = sys.argv[1]; BUILD, MODE, N = sys.argv[2], sys.argv[3],
 RUN = '/tmp/srv'; LOG = '/tmp/hbbs.log'; ADDR = '127.0.0.1:21116'; HZ = os.sysconf('SC_CLK_TCK')
 shutil.rmtree(RUN, ignore_errors=True); os.makedirs(RUN); open(LOG, 'w').close()
 PIN = {'srv': ['taskset', '-c', '0,1'], 'load': ['taskset', '-c', '2,3']} if os.environ.get('PIN') else {'srv': [], 'load': []}
-srv = None; ended = None; samples = []; others = []; stop = False
+srv = None; ended = None; samples = []; others = []; loads = []; stop = False
 def start():
     global srv
     args = PIN['srv'] + [W + '/hbbs-' + BUILD, '-r', '127.0.0.1:21117'] + (['-M', os.environ['RMEM']] if os.environ.get('RMEM') else [])
@@ -38,6 +38,7 @@ def sample():
         try:
             pid = srv.pid; c = cpu(pid); nb = (busy(), loadcpu(), c, time.time())
             if lb and nb[1] >= lb[1] and nb[2] >= lb[2]: others.append(((nb[0] - lb[0]) - (nb[1] - lb[1]) - (nb[2] - lb[2])) / (nb[3] - lb[3]) * 100)
+            if lb and nb[1] >= lb[1]: loads.append((nb[1] - lb[1]) / (nb[3] - lb[3]) * 100)
             lb = nb
             rss = int(re.search(r'VmRSS:\s+(\d+)', open('/proc/%d/status' % pid).read()).group(1)) / 1024
             if last and last[0] == pid: samples.append((time.time(), (c - last[1]) / (time.time() - last[2]) * 100, rss))
@@ -90,7 +91,7 @@ stop = True; print('\n'.join(lines + end))
 mem = [s[2] for s in samples] or [0]; q = len(mem) // 4 or 1; c = [s[1] for s in samples] or [0]
 print('server alive: %s; cpu %% of a core avg %.0f max %.0f; memory MB by quarter of the run %s, max %.0f; datagrams its socket dropped %d; panics in its log %d' % (srv.poll() is None, sum(c) / len(c), max(c),
     ' '.join('%.0f' % (sum(x) / len(x)) for x in (mem[i * q:(i + 1) * q] for i in range(4)) if x), max(mem), drops() - d0, open(LOG, errors='replace').read().count('panicked')))
-print('everything else on the machine, %% of a core: avg %.0f max %.0f' % (sum(others) / max(1, len(others)), max(others or [0])), flush=True)
+print('everything else on the machine, %% of a core: avg %.0f max %.0f; the load tool avg %.0f max %.0f' % (sum(others) / max(1, len(others)), max(others or [0]), sum(loads) / max(1, len(loads)), max(loads or [0])), flush=True)
 if ended: print('THE SERVER ENDED by itself %d s before the end of the run, exit status %s' % (time.time() - ended[0], ended[1]))
 log = [re.sub(r'^\[[^]]*?(\d\d:\d\d:\d\d)[^]]*\]', r'\1', l)[:170] for l in open(LOG, errors='replace') if 'update_pk' not in l and 'instead of insert' not in l and not re.search(r'IP change|Key:', l)]
 print('server log, last lines:\n  ' + '\n  '.join(x.rstrip() for x in log[-4:]), flush=True)

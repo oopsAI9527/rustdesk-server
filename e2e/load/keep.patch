@@ -1,0 +1,26 @@
+diff --git a/src/udp_seal.rs b/src/udp_seal.rs
+index 60288fc..cd99950 100644
+--- a/src/udp_seal.rs
++++ b/src/udp_seal.rs
+@@ -199,8 +199,20 @@ fn admit_hello(hello: &[u8], from: IpAddr, ms: u64, gate: &mut Gate) -> HelloIn
+ /// Called where the signing key is set.
+ pub(crate) fn set_key(sk: Option<&sign::SecretKey>) {
+     let master = *MASTER.get_or_init(|| {
++        // PROTOTYPE: the sessions outlive the process. Numbers go on from the clock, so none repeats.
+         let mut master = [0u8; 32];
+-        randombytes_into(&mut master);
++        match std::fs::read("udp_seal_secret") {
++            Ok(kept) if kept.len() == 32 => master.copy_from_slice(&kept),
++            _ => {
++                randombytes_into(&mut master);
++                std::fs::write("udp_seal_secret", master).ok();
++            }
++        }
++        let now = std::time::SystemTime::now()
++            .duration_since(std::time::UNIX_EPOCH)
++            .map_or(0, |d| d.as_micros() as u64);
++        NEXT_KEY_ID.store(now, Ordering::Relaxed);
++        NEXT_PN.store(now, Ordering::Relaxed);
+         master
+     });
+     let key = sk.and_then(|sk| ServerKey::new(sk, master));

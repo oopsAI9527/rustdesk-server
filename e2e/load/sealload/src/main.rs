@@ -10,7 +10,7 @@ use hbb_common::{
     rendezvous_proto::*,
     sodiumoxide::{self, base64, crypto::sign},
     tokio::{self, net::UdpSocket, time::{sleep, timeout, Duration, Instant}},
-    udp_seal::{is_cookie, is_sealed, ClientSeal},
+    udp_seal::{is_cookie, is_sealed, ClientSeal, ServerKey},
 };
 use std::sync::{atomic::{AtomicU64, Ordering::Relaxed}, Arc, Mutex, OnceLock};
 
@@ -164,12 +164,32 @@ async fn flood(a: &[String]) {
     println!("flood {} sent {} in {} s", a[6], sent, secs);
 }
 
+/// What one message costs the server, one after another on one thread.
+fn bench() {
+    let (pk, sk) = sign::gen_keypair(); let (dpk, dsk) = sign::gen_keypair();
+    let server = ServerKey::new(&sk, [7; 32]).unwrap(); let n = 20_000u64;
+    let mut c: Vec<_> = (0..n).map(|_| ClientSeal::new(&pk, Some(dsk.clone())).unwrap()).collect();
+    let hellos: Vec<_> = c.iter_mut().map(|c| c.hello(b"").unwrap()).collect();
+    let per = |t: std::time::Instant| t.elapsed().as_secs_f64() * 1e6 / n as f64;
+    let t = std::time::Instant::now();
+    let welcomes: Vec<_> = hellos.iter().enumerate().map(|(i, h)| { let (_, mut r) = server.open(h, || i as u64).unwrap(); server.seal(&mut r, 1, b"", || 0).unwrap() }).collect();
+    let hello = per(t);
+    for (c, w) in c.iter_mut().zip(&welcomes) { c.open(w).unwrap(); }
+    let data: Vec<_> = c.iter_mut().map(|c| c.seal(&[1; 30]).unwrap()).collect();
+    let t = std::time::Instant::now();
+    let opened: Vec<_> = data.iter().enumerate().map(|(i, d)| { let (o, mut r) = server.open(d, || 0).unwrap(); server.seal(&mut r, 1, &[1; 10], || i as u64).unwrap(); o }).collect();
+    let round = per(t);
+    let t = std::time::Instant::now(); assert!(opened.iter().all(|o| o.proven_by(&dpk.0)));
+    println!("COST to the server: hello and welcome {hello:.0} us, a registration opened and its answer sealed {round:.1} us, a proof {:.0} us", per(t));
+}
+
 fn pct(v: &mut Vec<u32>, p: f64) -> f64 { if v.is_empty() { return 0. } v.sort_unstable(); v[((v.len() - 1) as f64 * p) as usize] as f64 / 1000. }
 
 #[tokio::main]
 async fn main() {
     sodiumoxide::init().unwrap();
     let a: Vec<String> = std::env::args().collect();
+    if a[1] == "bench" { return bench() }
     if a[1] == "flood" { return flood(&a).await }
     let server = a[1].parse().unwrap();
     let half = a[2].starts_with('~');
