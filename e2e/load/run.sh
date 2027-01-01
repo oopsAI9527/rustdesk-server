@@ -16,5 +16,11 @@ swap) for n in 10000 50000; do one swap before sealed $n 60 after; one swap afte
 flood) for R in 1 2; do for k in "hello 20000" "hello 60000" "junk 60000" "data 60000" "plain 20000"; do four flood 2000 $k 60; done; done;;
 net) for R in 1 2; do for l in 0.05 0.2 0.5; do export LOSS=$l DELAY=20-200; four scale 5000 20 300; done; done;;
 soak) export CHURN=0.02,0.01; one soak after sealed 5000 9000 3; one soak before plain 5000 3600 3; one soak after plain 5000 3600 3;;
+capacity) export PIN=1; L=6000,4000,3000,2000,1500,1000,700,500,350
+  for R in 1 2 3; do for v in "before plain" "after plain" "after sealed"; do one capacity $v 20000 30 $L; done; done;;
+collapse) export PIN=1; for v in "after plain" "after sealed"; do one scale $v 200000 240 600; done; TEST_HBBS=no one scale after sealed 200000 240 900; one scale after sealed 150000 240 420;;
+stormbig) export PIN=1; for v in "after plain" "after sealed"; do one storm $v 100000 120; one storm $v 200000 240; done; TEST_HBBS=no one storm after sealed 200000 240;;
+smallbuf) sudo sysctl -qw net.core.rmem_default=212992; for R in 1 2; do four storm 50000 60; done;;
+smoke2) PIN=1 one capacity after sealed 2000 10 2000,1000,500;;
 esac
 echo "SET-$1-DONE"

@@ -24,6 +24,8 @@ enum M { Probing(u8), Plain(u8), Sealed }
 #[derive(Default)]
 struct Net { loss: f64, delay: (u64, u64), rebind: f64, restart: f64 }
 static NET: OnceLock<Net> = OnceLock::new();
+/// The pause between rounds, in ms: STEPS=40:6000,4000,... shortens it every 40 s once all devices have started.
+static EVERY: AtomicU64 = AtomicU64::new(15_000);
 fn net() -> &'static Net {
     NET.get_or_init(|| {
         let pair = |name: &str, sep: char| std::env::var(name).ok().and_then(|v| v.split_once(sep).map(|(a, b)| (a.parse::<f64>().unwrap(), b.parse::<f64>().unwrap()))).unwrap_or_default();
@@ -41,7 +43,7 @@ async fn tx(sock: &Arc<UdpSocket>, d: &[u8], to: std::net::SocketAddr) {
     tokio::spawn(async move { sleep(Duration::from_millis(ms)).await; sock.send_to(&d, to).await.ok(); });
 }
 
-async fn device(n: u32, seed: u32, server: std::net::SocketAddr, key: Option<sign::PublicKey>, start: Duration, every: Duration, end: Instant, st: Arc<Stats>) {
+async fn device(n: u32, seed: u32, server: std::net::SocketAddr, key: Option<sign::PublicKey>, start: Duration, end: Instant, st: Arc<Stats>) {
     sleep(start).await;
     let ip = std::net::Ipv4Addr::new(127, 1 + (n >> 16) as u8, (n >> 8) as u8, n as u8);
     let mut sock = match UdpSocket::bind((ip, 0)).await { Ok(s) => Arc::new(s), Err(e) => { eprintln!("bind {e}"); return } };
@@ -118,7 +120,7 @@ async fn device(n: u32, seed: u32, server: std::net::SocketAddr, key: Option<sig
             st.answers.fetch_add(1, Relaxed); st.lat.lock().unwrap().push(round.elapsed().as_micros() as u32);
             set(true, mode == M::Sealed, &st);
             if let M::Plain(r) = mode { mode = M::Plain((r + 1) % 64) }
-            sleep((round + every).saturating_duration_since(Instant::now())).await;
+            sleep((round + Duration::from_millis(EVERY.load(Relaxed))).saturating_duration_since(Instant::now())).await;
         } else {
             st.lost.fetch_add(1, Relaxed); set(false, false, &st);
             if !matches!(mode, M::Probing(_)) { fails += 1 }
@@ -174,14 +176,16 @@ async fn main() {
     let k64 = a[2].trim_start_matches('~').to_owned();
     let key = (k64 != "-").then(|| sign::PublicKey::from_slice(&base64::decode(&k64, base64::Variant::Original).unwrap()).unwrap());
     let (n, secs, ramp, seed): (u32, u64, f64, u32) = (a[3].parse().unwrap(), a[4].parse().unwrap(), a[5].parse().unwrap(), a[6].parse().unwrap());
-    let every = Duration::from_secs(a.get(7).map_or(15, |x| x.parse().unwrap()));
+    EVERY.store(a.get(7).map_or(15, |x| x.parse::<u64>().unwrap()) * 1000, Relaxed);
+    let steps: Option<(f64, Vec<u64>)> = std::env::var("STEPS").ok().map(|v| { let (s, l) = v.split_once(':').unwrap(); (s.parse().unwrap(), l.split(',').map(|x| x.parse().unwrap()).collect()) });
     let st = Arc::new(Stats::default());
     let t0 = Instant::now(); let end = t0 + Duration::from_secs(secs);
-    let tasks: Vec<_> = (0..n).map(|i| tokio::spawn(device(i, seed, server, key.filter(|_| !half || i % 2 == 0), Duration::from_secs_f64(ramp * i as f64 / n as f64), every, end, st.clone()))).collect();
+    let tasks: Vec<_> = (0..n).map(|i| tokio::spawn(device(i, seed, server, key.filter(|_| !half || i % 2 == 0), Duration::from_secs_f64(ramp * i as f64 / n as f64), end, st.clone()))).collect();
     let (mut all_up, mut all_sealed, mut lats, mut last) = (None, None, vec![], (0, 0));
     while Instant::now() < end {
         for _ in 0..25 { sleep(Duration::from_millis(200)).await;
             let t = t0.elapsed().as_secs_f64();
+            if let Some((len, list)) = &steps { let i = (t - ramp - 20.) / len; if i >= 0. { EVERY.store(list[(i as usize).min(list.len() - 1)], Relaxed) } }
             if all_up.is_none() && st.online.load(Relaxed) >= n as u64 * 999 / 1000 { all_up = Some(t) }
             if all_sealed.is_none() && st.sealed.load(Relaxed) >= n as u64 * 999 / 1000 / if half { 2 } else { 1 } { all_sealed = Some(t) } }
         let mut l = std::mem::take(&mut *st.lat.lock().unwrap());

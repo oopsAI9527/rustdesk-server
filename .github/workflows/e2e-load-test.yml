@@ -23,7 +23,7 @@ jobs:
       - name: Unit tests with the patches
         run: set -o pipefail; cargo test --locked --lib 2>&1 | grep -E "^test |test result|panicked|^error"
       - name: Smoke test
-        run: ulimit -n 65536 || true; W=$PWD/out bash e2e/load/run.sh smoke
+        run: ulimit -n 65536 || true; W=$PWD/out bash e2e/load/run.sh smoke2
       - uses: actions/upload-artifact@v4
         with: { name: bin, path: out, retention-days: 3 }
   load:
@@ -33,7 +33,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        set: [scale50, scale200, storm, buffer, swap, flood, net, soak]
+        set: [capacity, collapse, stormbig, smallbuf]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
