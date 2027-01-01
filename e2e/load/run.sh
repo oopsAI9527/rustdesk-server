@@ -28,6 +28,14 @@ core3) export PIN=0-2:3; for v in "old sealed" "after sealed" "after plain" "aft
 core4) for n in 100000 200000; do for v in "old sealed" "after sealed" "after plain" "after sealed"; do one storm $v $n $((n / 833)); done; done;;
 over) for p in 0:1-3 0-1:2-3; do export PIN=$p; for k in "hello 60000" "junk 60000" "data 60000" "plain 20000"; do for v in old after; do one flood $v sealed 10000 $k 60; done; done; done;;
 long) for l in 0.05 0.2; do for v in old after; do LOSS=$l DELAY=20-200 one scale $v sealed 5000 20 300; done; done; CHURN=0.02,0.01 one soak after sealed 5000 7200 3;;
+out2) export PIN=0-1:2-3 PROBE=200; for v in "old sealed" "after sealed" "before plain" "after plain" "after sealed" "old sealed"; do one outage $v 50000 60 5; done; CLIENT=old one outage after sealed 50000 60 5; for v in "old sealed" "after sealed"; do one outage $v 100000 120 5; done;;
+out3) export PIN=0-2:3 PROBE=200; for v in "old sealed" "after sealed" "before plain" "after sealed" "old sealed"; do one outage $v 50000 60 5; done; for v in "old sealed" "after sealed"; do one outage $v 50000 60 20; done;;
+rst1) export PIN=0:1-3 PROBE=200; for n in 50000 100000; do for v in "old sealed" "after sealed" "before plain" "after plain"; do one storm $v $n $((n / 833)); done; done;;
+rst2) export PIN=0-1:2-3 PROBE=200; for n in 50000 100000 200000; do for v in "old sealed" "after sealed" "before plain" "after sealed"; do one storm $v $n $((n / 833)); done; done;;
+proof) export PROBE=200; for p in 0:1-3 0-1:2-3; do export PIN=$p; for v in "old sealed" "after sealed" "before plain"; do LOSS=0.05 CHURN=0,0.02 one flood $v 5000 proof 3000 120; done; done;;
+loss) export PROBE=200; for l in 0.05 0.2; do for v in "old sealed" "after sealed" "before plain"; do LOSS=$l DELAY=20-200 one scale $v 5000 20 300; done; done; export PIN=0-1:2-3; for v in "old sealed" "after sealed" "before plain"; do LOSS=0.05 one scale $v 50000 60 300; done;;
+long2) export PROBE=50 CHURN=0.02,0.01; one soak after sealed 5000 7200 3; one soak before plain 5000 1800 3; one soak after plain 5000 1800 3;;
+smoke5) export PIN=0-1:2-3 PROBE=100; for v in "old sealed" "after sealed" "before plain"; do one outage $v 2000 5 10; done; one storm after sealed 2000 5; CHURN=0,0.02 one flood after sealed 2000 proof 3000 20;;
 smoke4) $W/sealload bench; NOINIT=1 $W/sealload bench; PIN=0-1:2-3 one storm after sealed 2000 5; one storm old sealed 2000 5;;
 smoke2) PIN=1 one capacity after sealed 2000 10 2000,1000,500;;
 esac

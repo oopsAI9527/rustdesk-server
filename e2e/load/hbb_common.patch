@@ -68,10 +68,10 @@ index fbdf332..84ecee7 100644
 +}
 diff --git a/src/udp_seal.rs b/src/udp_seal.rs
 new file mode 100644
-index 0000000..1fc103a
+index 0000000..4036cf9
 --- /dev/null
 +++ b/src/udp_seal.rs
-@@ -0,0 +1,1419 @@
+@@ -0,0 +1,1438 @@
 +//! Sealed datagrams between a client and its rendezvous server, one message per datagram and no
 +//! handshake to lose or reorder.
 +//!
@@ -870,6 +870,9 @@ index 0000000..1fc103a
 +                        _ => {}
 +                    }
 +                    self.previous = None;
++                    // The server still has the session: a new one would need its proof checked
++                    // before the pushes follow it.
++                    self.hello = None;
 +                }
 +                Some(payload.to_vec())
 +            }
@@ -1410,6 +1413,22 @@ index 0000000..1fc103a
 +
 +    // Datagrams recorded with these keys. The tests above still pass when both ends change
 +    // together, and a build already released would then drop every hello and stay in plaintext.
++    #[test]
++    fn an_answer_under_the_session_calls_off_the_hello_sent_beside_it() {
++        let (mut client, server, key_id) = established();
++        let again = client.seal(b"register").unwrap();
++        let hello = client.hello(b"").unwrap();
++        let (_, mut reply) = server.open(&again, || unreachable!()).unwrap();
++        let answer = server.seal(&mut reply, 0, b"ok", || 0).unwrap();
++        let (_, mut reply) = server.open(&hello, || key_id + 1).unwrap();
++        let welcome = server.seal(&mut reply, 0, b"", || unreachable!()).unwrap();
++
++        assert_eq!(client.open(&answer).unwrap(), b"ok");
++        assert!(client.open(&welcome).is_none(), "the session goes on");
++        let next = client.seal(b"register").unwrap();
++        assert_eq!(key_id_of(&next), Some(key_id));
++    }
++
 +    #[test]
 +    fn recorded_datagrams_still_open_and_seal_the_same() {
 +        let (server_pk, server_sk) = sign::keypair_from_seed(&sign::Seed([1; 32]));

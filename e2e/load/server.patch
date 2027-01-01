@@ -45,7 +45,7 @@ index 9e4cbec..450e88a 100644
      }
  }
 diff --git a/src/rendezvous_server.rs b/src/rendezvous_server.rs
-index 9555bed..e588c80 100644
+index 9555bed..80fd6b9 100644
 --- a/src/rendezvous_server.rs
 +++ b/src/rendezvous_server.rs
 @@ -1,5 +1,6 @@
@@ -81,14 +81,17 @@ index 9555bed..e588c80 100644
                          Data::RelayServers0(rs) => { self.parse_relay_servers(&rs); }
                          Data::RelayServers(rs) => { self.relay_servers = Arc::new(rs); }
                      }
-@@ -424,11 +430,42 @@ impl RendezvousServer {
+@@ -424,11 +430,45 @@ impl RendezvousServer {
          socket: &mut FramedSocket,
          key: &str,
      ) -> ResultType<()> {
 +        let (sealed, reply) = match udp_seal::open(bytes, addr.ip()) {
 +            UdpIn::Plain => (None, None),
 +            UdpIn::Drop => return Ok(()),
-+            UdpIn::Cookie(cookie) => return socket.send_bytes(cookie.into(), addr).await,
++            UdpIn::Cookie(cookie) => {
++                allow_err!(socket.send_bytes(cookie.into(), addr).await);
++                return Ok(());
++            }
 +            UdpIn::Hello => {
 +                let (tx, hello) = (self.tx.clone(), bytes.to_vec());
 +                tokio::spawn(async move {
@@ -124,7 +127,7 @@ index 9555bed..e588c80 100644
                          log::trace!("New peer registered: {:?} {:?}", &rp.id, &addr);
                          self.update_addr(rp.id, addr, socket).await?;
                          if self.inner.serial > rp.serial {
-@@ -440,14 +477,29 @@ impl RendezvousServer {
+@@ -440,14 +480,29 @@ impl RendezvousServer {
                              });
                              socket.send(&msg_out, addr).await?;
                          }
@@ -155,7 +158,7 @@ index 9555bed..e588c80 100644
                      if id.len() < 6 || id.len() > MAX_PEER_ID_LEN {
                          return send_rk_res(socket, addr, UUID_MISMATCH).await;
                      } else if !self.check_ip_blocker(&ip, &id).await {
-@@ -525,7 +577,11 @@ impl RendezvousServer {
+@@ -525,7 +580,11 @@ impl RendezvousServer {
                          result: register_pk_response::Result::OK.into(),
                          ..Default::default()
                      });
@@ -168,17 +171,18 @@ index 9555bed..e588c80 100644
                  }
                  Some(rendezvous_message::Union::PunchHoleRequest(ph)) => {
                      // UDP PunchHoleRequest is intentionally unsupported.
-@@ -608,8 +664,7 @@ impl RendezvousServer {
+@@ -608,8 +667,8 @@ impl RendezvousServer {
                      if let Some(peer) = self.pm.get_in_memory(&rf.id).await {
                          let mut msg_out = RendezvousMessage::new();
                          msg_out.set_request_relay(relay_request_for_peer(rf, addr));
 -                        let peer_addr = peer.read().await.socket_addr;
 -                        self.tx.send(Data::Msg(msg_out.into(), peer_addr)).ok();
-+                        self.send_to_peer(msg_out, &*peer.read().await).ok();
++                        let peer = peer.read().await;
++                        self.send_to_peer(msg_out, &peer, peer.socket_addr).ok();
                      }
                      return true;
                  }
-@@ -681,7 +736,7 @@ impl RendezvousServer {
+@@ -681,7 +740,7 @@ impl RendezvousServer {
          &mut self,
          id: String,
          socket_addr: SocketAddr,
@@ -187,7 +191,7 @@ index 9555bed..e588c80 100644
      ) -> ResultType<()> {
          let (request_pk, ip_change) = if let Some(old) = self.pm.get_in_memory(&id).await {
              let mut old = old.write().await;
-@@ -961,15 +1016,28 @@ impl RendezvousServer {
+@@ -961,15 +1020,33 @@ impl RendezvousServer {
          key: &str,
          ws: bool,
      ) -> ResultType<()> {
@@ -196,7 +200,7 @@ index 9555bed..e588c80 100644
          if let Some(addr) = to_addr {
 -            self.tx.send(Data::Msg(msg.into(), addr))?;
 +            match self.pm.get_in_memory(&id).await {
-+                Some(peer) => self.send_to_peer(msg, &*peer.read().await)?,
++                Some(peer) => self.send_to_peer(msg, &*peer.read().await, addr)?,
 +                None => self.tx.send(Data::Msg(msg.into(), addr))?,
 +            }
          } else {
@@ -205,11 +209,16 @@ index 9555bed..e588c80 100644
          Ok(())
      }
  
-+    /// Pushes `msg` to where `peer` is registered, sealed if its route points at its seal.
-+    fn send_to_peer(&self, msg: RendezvousMessage, peer: &Peer) -> ResultType<()> {
++    /// Pushes `msg` sealed if `peer`'s route points at its seal, or else to `addr` as it is.
++    fn send_to_peer(
++        &self,
++        msg: RendezvousMessage,
++        peer: &Peer,
++        addr: SocketAddr,
++    ) -> ResultType<()> {
 +        self.tx.send(match udp_seal::push_key(peer) {
 +            Some(key_id) => Data::SealedMsg(msg.into(), peer.socket_addr, key_id),
-+            None => Data::Msg(msg.into(), peer.socket_addr),
++            None => Data::Msg(msg.into(), addr),
 +        })?;
 +        Ok(())
 +    }
@@ -217,7 +226,7 @@ index 9555bed..e588c80 100644
      #[inline]
      async fn handle_udp_punch_hole_request(
          &mut self,
-@@ -1447,7 +1515,7 @@ async fn test_hbbs(addr: SocketAddr) -> ResultType<()> {
+@@ -1447,7 +1524,7 @@ async fn test_hbbs(addr: SocketAddr) -> ResultType<()> {
  
  #[inline]
  async fn send_rk_res(
@@ -226,7 +235,7 @@ index 9555bed..e588c80 100644
      addr: SocketAddr,
      res: register_pk_response::Result,
  ) -> ResultType<()> {
-@@ -1491,6 +1559,21 @@ async fn forward_udp(
+@@ -1491,6 +1568,21 @@ async fn forward_udp(
      socket.send(msg, addr).await
  }
  
@@ -248,7 +257,7 @@ index 9555bed..e588c80 100644
  #[inline]
  async fn create_tcp_listener(bind_addr: Option<IpAddr>, port: i32) -> ResultType<TcpListener> {
      let s = listen_tcp(bind_addr, port as _).await?;
-@@ -1531,6 +1614,143 @@ mod tests {
+@@ -1531,6 +1623,145 @@ mod tests {
          );
      }
  
@@ -370,7 +379,9 @@ index 9555bed..e588c80 100644
 +            let peer = rs.pm.get_in_memory(id).await.unwrap();
 +            let mut msg = RendezvousMessage::new();
 +            msg.set_punch_hole(Default::default());
-+            rs.send_to_peer(msg.clone(), &*peer.read().await).unwrap();
++            let peer = peer.read().await;
++            rs.send_to_peer(msg.clone(), &peer, peer.socket_addr)
++                .unwrap();
 +            let pushed = match pushes.recv().await.unwrap() {
 +                Data::SealedMsg(msg, to, key_id) if seals => {
 +                    assert_eq!(to, at.local_addr().unwrap());
@@ -394,10 +405,10 @@ index 9555bed..e588c80 100644
          assert_eq!(max_message_kb(""), DEFAULT_MAX_MESSAGE_KB);
 diff --git a/src/udp_seal.rs b/src/udp_seal.rs
 new file mode 100644
-index 0000000..b91a175
+index 0000000..a3e42ae
 --- /dev/null
 +++ b/src/udp_seal.rs
-@@ -0,0 +1,968 @@
+@@ -0,0 +1,995 @@
 +//! The server side of `hbb_common::udp_seal`: the process secret, the hello budget and each peer's
 +//! seal. A seal the device proved guards the route while the device keeps registering under it, so
 +//! neither plaintext nor an unproven session can move the route then.
@@ -479,7 +490,7 @@ index 0000000..b91a175
 +
 +impl PeerSeal {
 +    fn guards(&self, now: Instant) -> bool {
-+        self.active && self.proven && now.duration_since(self.seen) < GUARD
++        self.proven && now.duration_since(self.seen) < GUARD
 +    }
 +}
 +
@@ -590,10 +601,15 @@ index 0000000..b91a175
 +            window,
 +            per_window(PER_ADDR_HELLOS_PER_SEC),
 +        ) && within(&mut gate.cookied, window, per_window(hellos_per_sec()));
-+        return if room { HelloIn::Take } else { HelloIn::Drop };
++        if room {
++            return HelloIn::Take;
++        }
 +    }
 +    if within(&mut gate.hellos, window, per_window(hellos_per_sec())) {
 +        return HelloIn::Take;
++    }
++    if valid {
++        return HelloIn::Drop;
 +    }
 +    match gate.cookie(&gate.secret, from) {
 +        Some(cookie) => HelloIn::Cookie(cookie),
@@ -1226,6 +1242,7 @@ index 0000000..b91a175
 +            "the route stays, as the IP changed"
 +        );
 +        assert_eq!(push_key(&d.peer), None);
++        assert!(guarded(&d.peer, now), "against others, until it does");
 +        assert!(
 +            !d.admit(Some(&register_peer), now),
 +            "the registration replayed"
@@ -1340,6 +1357,27 @@ index 0000000..b91a175
 +            admit_hello(&hello, other, now, &mut gate),
 +            HelloIn::Take
 +        ));
++    }
++
++    #[test]
++    fn a_cookie_past_its_own_budget_still_has_the_one_of_all_hellos() {
++        let (pk, _) = sign::gen_keypair();
++        let (nat, now) = ("10.0.0.1".parse().unwrap(), 60_000);
++        let mut gate = Gate::new();
++        gate.rotate(now / 1000);
++        let cookie = gate.cookie(&gate.secret, nat).unwrap();
++        let mut client = ClientSeal::new(&pk, None).unwrap();
++        let hello = client.seal(b"").unwrap();
++        let again = client
++            .on_cookie(&udp_seal::cookie_reply(&hello, cookie).unwrap())
++            .unwrap();
++        // The address's share of a window is one, and everyone's comes after it.
++        for _ in 0..1 + per_window(hellos_per_sec()) {
++            let taken = admit_hello(&again, nat, now, &mut gate);
++            assert!(matches!(taken, HelloIn::Take));
++        }
++        let past = admit_hello(&again, nat, now, &mut gate);
++        assert!(matches!(past, HelloIn::Drop), "it has its cookie");
 +    }
 +
 +    #[test]

@@ -8,6 +8,22 @@ index 8da29a2..2308306 100644
  mod peer;
 +mod udp_seal;
  mod version;
+diff --git a/src/main.rs b/src/main.rs
+index d422c3c..1eb035a 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -13,6 +13,11 @@ fn main() -> ResultType<()> {
+         .format(opt_format)
+         .write_mode(WriteMode::Async)
+         .start()?;
++    // Without this libsodium keeps its reference implementations, and its random number
++    // generator is not safe to share between threads.
++    if hbb_common::sodiumoxide::init().is_err() {
++        hbb_common::log::error!("Failed to initialize libsodium");
++    }
+     let args = format!(
+         "-c --config=[FILE] +takes_value 'Sets a custom config file'
+         -b, --bind=[IP] 'Sets the IP address to bind to (default: all interfaces)'
 diff --git a/src/peer.rs b/src/peer.rs
 index 9e4cbec..450e88a 100644
 --- a/src/peer.rs
@@ -29,7 +45,7 @@ index 9e4cbec..450e88a 100644
      }
  }
 diff --git a/src/rendezvous_server.rs b/src/rendezvous_server.rs
-index 9555bed..1f16bb4 100644
+index 9555bed..e588c80 100644
 --- a/src/rendezvous_server.rs
 +++ b/src/rendezvous_server.rs
 @@ -1,5 +1,6 @@
@@ -39,15 +55,16 @@ index 9555bed..1f16bb4 100644
  use hbb_common::{
      allow_err, bail,
      bytes::{Bytes, BytesMut},
-@@ -43,6 +44,7 @@ use std::{
+@@ -43,6 +44,8 @@ use std::{
  #[derive(Clone, Debug)]
  enum Data {
      Msg(Box<RendezvousMessage>, SocketAddr),
 +    SealedMsg(Box<RendezvousMessage>, SocketAddr, u64),
++    Welcome(Vec<u8>, SocketAddr),
      RelayServers0(String),
      RelayServers(RelayServers),
  }
-@@ -184,6 +186,7 @@ impl RendezvousServer {
+@@ -184,6 +187,7 @@ impl RendezvousServer {
          rmem: usize,
      ) -> ResultType<()> {
          let (key, sk) = Self::get_server_sk(key)?;
@@ -55,15 +72,16 @@ index 9555bed..1f16bb4 100644
          init_client_ip_config()?;
          let nat_port = port - 1;
          let ws_port = port + 2;
-@@ -343,6 +346,7 @@ impl RendezvousServer {
+@@ -343,6 +347,8 @@ impl RendezvousServer {
                  Some(data) = rx.recv() => {
                      match data {
                          Data::Msg(msg, addr) => { allow_err!(forward_udp(socket, msg.as_ref(), addr).await); }
 +                        Data::SealedMsg(msg, addr, key_id) => { allow_err!(forward_sealed(socket, msg.as_ref(), addr, key_id).await); }
++                        Data::Welcome(welcome, addr) => { allow_err!(socket.send_bytes(welcome.into(), addr).await); }
                          Data::RelayServers0(rs) => { self.parse_relay_servers(&rs); }
                          Data::RelayServers(rs) => { self.relay_servers = Arc::new(rs); }
                      }
-@@ -424,11 +428,37 @@ impl RendezvousServer {
+@@ -424,11 +430,42 @@ impl RendezvousServer {
          socket: &mut FramedSocket,
          key: &str,
      ) -> ResultType<()> {
@@ -71,9 +89,14 @@ index 9555bed..1f16bb4 100644
 +            UdpIn::Plain => (None, None),
 +            UdpIn::Drop => return Ok(()),
 +            UdpIn::Cookie(cookie) => return socket.send_bytes(cookie.into(), addr).await,
-+            UdpIn::Hello(reply) => {
-+                let mut socket = ReplySocket::new(socket, Some(reply));
-+                return socket.send(&RendezvousMessage::new(), addr).await;
++            UdpIn::Hello => {
++                let (tx, hello) = (self.tx.clone(), bytes.to_vec());
++                tokio::spawn(async move {
++                    if let Some(welcome) = udp_seal::welcome(&hello) {
++                        tx.send(Data::Welcome(welcome, addr)).ok();
++                    }
++                });
++                return Ok(());
 +            }
 +            UdpIn::Sealed(opened, reply) => (Some(opened), Some(reply)),
 +        };
@@ -101,7 +124,7 @@ index 9555bed..1f16bb4 100644
                          log::trace!("New peer registered: {:?} {:?}", &rp.id, &addr);
                          self.update_addr(rp.id, addr, socket).await?;
                          if self.inner.serial > rp.serial {
-@@ -440,14 +470,29 @@ impl RendezvousServer {
+@@ -440,14 +477,29 @@ impl RendezvousServer {
                              });
                              socket.send(&msg_out, addr).await?;
                          }
@@ -132,7 +155,7 @@ index 9555bed..1f16bb4 100644
                      if id.len() < 6 || id.len() > MAX_PEER_ID_LEN {
                          return send_rk_res(socket, addr, UUID_MISMATCH).await;
                      } else if !self.check_ip_blocker(&ip, &id).await {
-@@ -525,7 +570,11 @@ impl RendezvousServer {
+@@ -525,7 +577,11 @@ impl RendezvousServer {
                          result: register_pk_response::Result::OK.into(),
                          ..Default::default()
                      });
@@ -145,7 +168,7 @@ index 9555bed..1f16bb4 100644
                  }
                  Some(rendezvous_message::Union::PunchHoleRequest(ph)) => {
                      // UDP PunchHoleRequest is intentionally unsupported.
-@@ -608,8 +657,7 @@ impl RendezvousServer {
+@@ -608,8 +664,7 @@ impl RendezvousServer {
                      if let Some(peer) = self.pm.get_in_memory(&rf.id).await {
                          let mut msg_out = RendezvousMessage::new();
                          msg_out.set_request_relay(relay_request_for_peer(rf, addr));
@@ -155,7 +178,7 @@ index 9555bed..1f16bb4 100644
                      }
                      return true;
                  }
-@@ -681,7 +729,7 @@ impl RendezvousServer {
+@@ -681,7 +736,7 @@ impl RendezvousServer {
          &mut self,
          id: String,
          socket_addr: SocketAddr,
@@ -164,7 +187,7 @@ index 9555bed..1f16bb4 100644
      ) -> ResultType<()> {
          let (request_pk, ip_change) = if let Some(old) = self.pm.get_in_memory(&id).await {
              let mut old = old.write().await;
-@@ -961,15 +1009,28 @@ impl RendezvousServer {
+@@ -961,15 +1016,28 @@ impl RendezvousServer {
          key: &str,
          ws: bool,
      ) -> ResultType<()> {
@@ -194,7 +217,7 @@ index 9555bed..1f16bb4 100644
      #[inline]
      async fn handle_udp_punch_hole_request(
          &mut self,
-@@ -1447,7 +1508,7 @@ async fn test_hbbs(addr: SocketAddr) -> ResultType<()> {
+@@ -1447,7 +1515,7 @@ async fn test_hbbs(addr: SocketAddr) -> ResultType<()> {
  
  #[inline]
  async fn send_rk_res(
@@ -203,7 +226,7 @@ index 9555bed..1f16bb4 100644
      addr: SocketAddr,
      res: register_pk_response::Result,
  ) -> ResultType<()> {
-@@ -1491,6 +1552,21 @@ async fn forward_udp(
+@@ -1491,6 +1559,21 @@ async fn forward_udp(
      socket.send(msg, addr).await
  }
  
@@ -225,7 +248,7 @@ index 9555bed..1f16bb4 100644
  #[inline]
  async fn create_tcp_listener(bind_addr: Option<IpAddr>, port: i32) -> ResultType<TcpListener> {
      let s = listen_tcp(bind_addr, port as _).await?;
-@@ -1531,6 +1607,139 @@ mod tests {
+@@ -1531,6 +1614,143 @@ mod tests {
          );
      }
  
@@ -316,7 +339,11 @@ index 9555bed..1f16bb4 100644
 +                rs.handle_udp(&BytesMut::from(&hello[..]), from, &mut socket, "")
 +                    .await
 +                    .unwrap();
-+                assert_eq!(seal.open(&heard(&at).await.unwrap()).unwrap(), b"");
++                let Data::Welcome(welcome, to) = pushes.recv().await.unwrap() else {
++                    panic!("a hello is answered by its welcome");
++                };
++                assert_eq!(to, from);
++                assert_eq!(seal.open(&welcome).unwrap(), b"");
 +            }
 +
 +            let (rs, socket, seal) = (&mut rs, &mut socket, &mut seal);
@@ -367,10 +394,10 @@ index 9555bed..1f16bb4 100644
          assert_eq!(max_message_kb(""), DEFAULT_MAX_MESSAGE_KB);
 diff --git a/src/udp_seal.rs b/src/udp_seal.rs
 new file mode 100644
-index 0000000..039ccce
+index 0000000..b91a175
 --- /dev/null
 +++ b/src/udp_seal.rs
-@@ -0,0 +1,938 @@
+@@ -0,0 +1,968 @@
 +//! The server side of `hbb_common::udp_seal`: the process secret, the hello budget and each peer's
 +//! seal. A seal the device proved guards the route while the device keeps registering under it, so
 +//! neither plaintext nor an unproven session can move the route then.
@@ -398,9 +425,11 @@ index 0000000..039ccce
 +
 +const CAPS: u8 = udp_seal::CAP_PUSHES_SEALED;
 +
-+/// Hellos share the one UDP thread at about 0.1 ms each, and 0.1 more for their proofs, on a cloud
-+/// core: this and as many cookied ones keep a flood to under half of it.
++/// Hellos a server with one core lets in, and as many cookied ones, at about 0.1 ms each: a flood
++/// gets under half of it. Each further core lets in twice that, as `welcome` runs on those.
 +const MAX_HELLOS_PER_SEC: u32 = 1_000;
++/// Letting one in and sending its welcome still takes the UDP thread about 0.01 ms.
++const MAX_HELLOS_ALL_CORES: u32 = 16_000;
 +/// One address's share of the hellos a valid cookie lets in, so that none takes them all.
 +const PER_ADDR_HELLOS_PER_SEC: u32 = 100;
 +/// Budgets are counted per window this long, so the hellos a flood gets in come in bursts too short
@@ -414,11 +443,13 @@ index 0000000..039ccce
 +/// Ed25519 checks a hello can buy: two for an ID another machine turns out to hold, by its
 +/// RegisterPeer and its RegisterPk, and one for the ID the device takes instead.
 +const PROOF_TRIES: u64 = 3;
-+/// One check for each hello the two budgets let in, counted per window as they are: a flood
-+/// cannot save up sessions and spend their tries at once.
-+const MAX_PROOFS_PER_SEC: u32 = 2 * MAX_HELLOS_PER_SEC;
-+/// Sessions tracked at once; a slot is reused only after this many newer sessions.
-+const PROOF_SLOTS: usize = 1 << 17;
++/// The UDP thread checks them at about 0.05 ms each, counted per window as the hellos are: a flood
++/// cannot save up sessions and spend their tries at once. One past this is checked at a later
++/// registration.
++const MAX_PROOFS_PER_SEC: u32 = 2_000;
++/// Sessions tracked at once; a slot is reused only after this many newer sessions, and a session
++/// that lost its slot is not checked again.
++const PROOF_SLOTS: usize = 1 << 20;
 +/// As long as hbbs counts a peer online after its last registration: two heartbeats.
 +const GUARD: Duration = Duration::from_secs(30);
 +
@@ -464,8 +495,8 @@ index 0000000..039ccce
 +
 +pub(crate) enum UdpIn {
 +    Plain,
-+    /// The reply seals the welcome. What a hello carried is left out: anyone can replay one.
-+    Hello(Reply),
++    /// A hello within the budget, for `welcome`. What it carries is left out: anyone can replay one.
++    Hello,
 +    Sealed(Opened, Reply),
 +    /// A hello past the budget: the cookie reply to send back as it is.
 +    Cookie(Vec<u8>),
@@ -558,10 +589,10 @@ index 0000000..039ccce
 +            &mut gate.per_addr[bucket],
 +            window,
 +            per_window(PER_ADDR_HELLOS_PER_SEC),
-+        ) && within(&mut gate.cookied, window, per_window(MAX_HELLOS_PER_SEC));
++        ) && within(&mut gate.cookied, window, per_window(hellos_per_sec()));
 +        return if room { HelloIn::Take } else { HelloIn::Drop };
 +    }
-+    if within(&mut gate.hellos, window, per_window(MAX_HELLOS_PER_SEC)) {
++    if within(&mut gate.hellos, window, per_window(hellos_per_sec())) {
 +        return HelloIn::Take;
 +    }
 +    match gate.cookie(&gate.secret, from) {
@@ -594,19 +625,29 @@ index 0000000..039ccce
 +    };
 +    if udp_seal::is_hello(datagram) {
 +        let ms = EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64;
-+        match admit_hello(datagram, from, ms, &mut GATE.lock().unwrap()) {
-+            HelloIn::Take => {}
++        return match admit_hello(datagram, from, ms, &mut GATE.lock().unwrap()) {
++            HelloIn::Take => UdpIn::Hello,
 +            HelloIn::Cookie(cookie) => {
-+                return udp_seal::cookie_reply(datagram, cookie).map_or(UdpIn::Drop, UdpIn::Cookie)
++                udp_seal::cookie_reply(datagram, cookie).map_or(UdpIn::Drop, UdpIn::Cookie)
 +            }
-+            HelloIn::Drop => return UdpIn::Drop,
-+        }
++            HelloIn::Drop => UdpIn::Drop,
++        };
 +    }
-+    match key.open(datagram, || NEXT_KEY_ID.fetch_add(1, Ordering::Relaxed)) {
-+        Some((opened, reply)) if opened.pn.is_none() => UdpIn::Hello(reply),
++    match key.open(datagram, new_key_id) {
 +        Some((opened, reply)) => UdpIn::Sealed(opened, reply),
 +        None => UdpIn::Drop,
 +    }
++}
++
++/// Answers a hello `open` let in. Call it away from the UDP thread: after a restart every device
++/// says hello at once, and their registrations wait behind what that thread does.
++pub(crate) fn welcome(hello: &[u8]) -> Option<Vec<u8>> {
++    let (_, mut reply) = KEY.read().unwrap().as_ref()?.open(hello, new_key_id)?;
++    seal(&mut reply, b"")
++}
++
++fn new_key_id() -> u64 {
++    NEXT_KEY_ID.fetch_add(1, Ordering::Relaxed)
 +}
 +
 +pub(crate) fn seal(reply: &mut Reply, payload: &[u8]) -> Option<Vec<u8>> {
@@ -674,6 +715,17 @@ index 0000000..039ccce
 +        window,
 +        per_window(MAX_PROOFS_PER_SEC),
 +    )
++}
++
++/// Hellos let in a second, and as many cookied ones.
++fn hellos_per_sec() -> u32 {
++    static PER_SEC: OnceLock<u32> = OnceLock::new();
++    *PER_SEC.get_or_init(|| hellos_for(std::thread::available_parallelism().map_or(1, |n| n.get())))
++}
++
++fn hellos_for(cores: usize) -> u32 {
++    let others = cores.saturating_sub(1).min(64) as u32;
++    (2 * others * MAX_HELLOS_PER_SEC).clamp(MAX_HELLOS_PER_SEC, MAX_HELLOS_ALL_CORES)
 +}
 +
 +const fn per_window(per_sec: u32) -> u32 {
@@ -1197,13 +1249,20 @@ index 0000000..039ccce
 +    }
 +
 +    #[test]
++    fn each_further_core_lets_more_hellos_in() {
++        let budget = [1, 2, 4, 9, 64].map(hellos_for);
++        assert_eq!(budget, [1_000, 2_000, 6_000, 16_000, 16_000]);
++        assert!(budget.iter().all(|&b| per_window(b) as u64 * 1000 / WINDOW_MS == b as u64));
++    }
++
++    #[test]
 +    fn a_hello_past_the_budget_gets_a_cookie_only_its_address_can_use() {
 +        let mut client = ClientSeal::new(&sign::gen_keypair().0, None).unwrap();
 +        let hello = client.seal(b"").unwrap();
 +        let a: IpAddr = "10.0.0.1".parse().unwrap();
 +        let mut gate = Gate::new();
 +        let fill = |gate: &mut Gate, now| {
-+            for _ in 0..per_window(MAX_HELLOS_PER_SEC) {
++            for _ in 0..per_window(hellos_per_sec()) {
 +                assert!(matches!(admit_hello(&hello, a, now, gate), HelloIn::Take));
 +            }
 +        };
@@ -1245,7 +1304,7 @@ index 0000000..039ccce
 +        let now = 60_000;
 +        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
 +        let junk = ClientSeal::new(&pk, None).unwrap().seal(b"").unwrap();
-+        for _ in 0..per_window(MAX_HELLOS_PER_SEC) {
++        for _ in 0..per_window(hellos_per_sec()) {
 +            admit_hello(&junk, ip("10.0.0.9"), now, &mut gate);
 +        }
 +        let cookied = |gate: &mut Gate, from: IpAddr| {
@@ -1289,10 +1348,8 @@ index 0000000..039ccce
 +        let mut client = ClientSeal::new(&pk, None).unwrap();
 +        let hello = client.seal(b"register").unwrap();
 +        let from: IpAddr = "10.0.0.1".parse().unwrap();
-+        let UdpIn::Hello(mut reply) = open(&hello, from) else {
-+            panic!("a hello to this server opens, and what it carries is not handed on");
-+        };
-+        let welcome = seal(&mut reply, b"").unwrap();
++        assert!(matches!(open(&hello, from), UdpIn::Hello));
++        let welcome = welcome(&hello).unwrap();
 +        assert_eq!(client.open(&welcome).unwrap(), b"");
 +        assert_eq!(client.pushes_sealed(), CAPS != 0);
 +        let data = client.seal(b"register").unwrap();

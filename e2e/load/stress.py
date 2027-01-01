@@ -4,7 +4,9 @@ scale  <build> <mode> <n> <ramp> <secs>              n devices registering every
 storm  <build> <mode> <n> <ramp>                     the server restarts under n registered devices
 swap   <build> <mode> <n> <ramp> <other build>       it restarts as the other build
 flood  <build> <mode> <n> <kind> <pps> <secs>        a flood while n devices register
+outage <build> <mode> <n> <ramp> <secs>              nothing gets through for that long, the server stays up
 soak   <build> <mode> <n> <secs> <interval>          for hours, with CHURN
+CLIENT=old|new picks the client's half (default: old for the build "old"); PROBE=<calls a second>, see sealload.
 capacity <build> <mode> <n> <step secs> <ms,ms,...>   the same devices register faster and faster
 PIN=0-1:2-3 keeps the server on cores 0-1 and the load on 2-3. RMEM=<bytes> asks for a larger receive buffer. Processor time and memory are read from /proc every 5 s."""
 import os, re, shutil, signal, subprocess, sys, threading, time
@@ -12,6 +14,7 @@ W = os.environ['W']; T = sys.argv[1]; BUILD, MODE, N = sys.argv[2], sys.argv[3],
 RUN = '/tmp/srv'; LOG = '/tmp/hbbs.log'; ADDR = '127.0.0.1:21116'; HZ = os.sysconf('SC_CLK_TCK')
 shutil.rmtree(RUN, ignore_errors=True); os.makedirs(RUN); open(LOG, 'w').close()
 P = (os.environ.get('PIN') or '').split(':'); PIN = {'srv': ['taskset', '-c', P[0]], 'load': ['taskset', '-c', P[1]]} if len(P) == 2 else {'srv': [], 'load': []}
+TOOL = W + '/sealload-' + (os.environ.get('CLIENT') or ('old' if BUILD == 'old' else 'new')); os.environ['DEVICES'] = str(N)
 srv = None; ended = None; samples = []; others = []; loads = []; stop = False
 def start():
     global srv
@@ -27,7 +30,7 @@ def loadcpu():
     for d in os.listdir('/proc'):
         if d.isdigit():
             try:
-                if open('/proc/%s/comm' % d).read().strip() == 'sealload': t += cpu(int(d))
+                if open('/proc/%s/comm' % d).read().strip().startswith('sealload'): t += cpu(int(d))
             except OSError: pass
     return t
 def sample():
@@ -56,15 +59,15 @@ def key():
         except OSError: pass
         time.sleep(.2)
     sys.exit('the server made no key: ' + open(LOG, errors='replace').read()[-800:])
-def load(secs, ramp, every=15): return subprocess.Popen(PIN['load'] + [W + '/sealload', ADDR, CK, str(N), str(int(secs)), str(ramp), '1', str(every)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+def load(secs, ramp, every=15): return subprocess.Popen(PIN['load'] + [TOOL, ADDR, CK, str(N), str(int(secs)), str(ramp), '1', str(every)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
 def done(p):
     out = p.stdout.read().splitlines(); p.wait()
     odd = [l for l in out if not re.match(r' *\d+s online|SUMMARY|TIMES', l)]
     if odd or p.returncode: print('LOAD TOOL: exit %s, %d other lines, first: %s' % (p.returncode, len(odd), odd[:2]))
     return [l for l in out if re.match(r' *\d+s online', l)], [l for l in out if re.match('SUMMARY|TIMES', l)]
-start(); K = key(); time.sleep(3); threading.Thread(target=sample, daemon=True).start()
+start(); K = os.environ['KEY'] = key(); time.sleep(3); threading.Thread(target=sample, daemon=True).start()
 CK = {'sealed': K, 'mixed': '~' + K}.get(MODE, '-')
-d0 = drops(); print('== %s%s' % (' '.join(sys.argv[1:]), ''.join(' %s=%s' % (k, os.environ[k]) for k in ('LOSS', 'DELAY', 'CHURN', 'RMEM', 'PIN') if os.environ.get(k))), flush=True)
+d0 = drops(); print('== %s%s' % (' '.join(sys.argv[1:]), ''.join(' %s=%s' % (k, os.environ[k]) for k in ('LOSS', 'DELAY', 'CHURN', 'RMEM', 'PIN', 'CLIENT', 'PROBE') if os.environ.get(k))), flush=True)
 if T == 'scale':
     lines, end = done(load(sys.argv[6], sys.argv[5])); lines = lines[::4]
 elif T in ('storm', 'swap'):
@@ -74,9 +77,13 @@ elif T in ('storm', 'swap'):
     start(); t = ramp + 61; lines, end = done(p)
     print('server killed, started again as "%s" at about %d s' % (BUILD, t))
     lines = [l for l in lines if float(l.split('s')[0]) >= t - 8]; lines = lines[:14] + lines[14::6]
+elif T == 'outage':
+    ramp, secs = float(sys.argv[5]), float(sys.argv[6]); os.environ['OUTAGE'] = '%g,%g' % (ramp + 60, secs)
+    lines, end = done(load(ramp + 60 + secs + 120, ramp)); print('nothing got through from %g s to %g s' % (ramp + 60, ramp + 60 + secs))
+    lines = [l for l in lines if float(l.split('s')[0]) >= ramp + 50]
 elif T == 'flood':
     kind, pps, secs = sys.argv[5], sys.argv[6], int(sys.argv[7]); p = load(secs + 120, 10); time.sleep(45)
-    print(subprocess.run([W + '/sealload', 'flood', ADDR, K, pps, str(secs), kind], capture_output=True, text=True).stdout.strip())
+    print(subprocess.run([TOOL, 'flood', ADDR, K, pps, str(secs), kind], capture_output=True, text=True).stdout.strip())
     lines, end = done(p); lines = lines[7::3]
 elif T == 'capacity':
     step, ms = float(sys.argv[5]), sys.argv[6]; os.environ['STEPS'] = '%g:%s' % (step, ms); ms = [int(x) for x in ms.split(',')]; t0 = time.time()
